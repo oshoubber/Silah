@@ -17,11 +17,18 @@ Control the **Lian Li HydroShift II OLED Curved** on Windows 11. Tune your fans 
 | :---: | :---: | :---: |
 | [![Pump curve based on coolant temperature](docs/screenshots/cooling.png)](docs/screenshots/cooling.png) | [![Rainbow lighting preview](docs/screenshots/lighting.png)](docs/screenshots/lighting.png) | [![OLED layout with temperature overlays](docs/screenshots/display.png)](docs/screenshots/display.png) |
 
-## Design decisions
+## Performance by design
 
-- **One portable EXE.** Silah runs locally in Rust. Install the optional CPU sensor only if you need it.
-- **Separate editor and controller.** Closing the window frees graphics resources while cooling and OLED playback continue in the tray.
-- **Cached video.** Silah prepares each loop once, so temperature changes update the overlay without re-encoding the video.
+| Windows x64 | EXE | ZIP | Tray RAM | Tray CPU |
+| --- | ---: | ---: | ---: | ---: |
+| [v0.4.11](https://github.com/oshoubber/Silah/releases/tag/v0.4.11) | 12.6 MiB | 6.9 MiB | 26.4 MiB | 0.03% |
+
+With the editor closed, we measured the controller, GPU reader and optional CPU sensor together for 55 seconds on one PC with 16 logical processors. The table shows their average private working set and share of system CPU capacity. Usage can rise while editing or encoding video.
+
+- **Small download.** Silah ships as one native Rust executable and uses Windows’ built-in video codecs.
+- **Lower memory use.** Closing the editor releases its graphics resources. The tray controller keeps cooling and OLED playback running.
+- **Less idle work.** Extra sensor polling stops when the dashboard is hidden. The animated background pauses after 10 seconds of inactivity or when the window loses focus.
+- **Efficient playback.** Silah streams cached video in small blocks and updates live readings without re-encoding the loop.
 
 > Hardware control is experimental. Verify fan assignments before enabling control and keep firmware thermal protection enabled.
 
