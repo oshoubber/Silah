@@ -1,0 +1,4 @@
+# A maintenance advisory should fail the dependency check even without a CVE.
+[output]
+deny = ["unmaintained"]
+quiet = false

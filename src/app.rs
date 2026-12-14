@@ -1,0 +1,1319 @@
+use crate::{
+    controller::{Cmd, Notice},
+    model::*,
+    oled::Action,
+    platform::{self, Tray},
+    runtime::{self, Draft, Request, Start},
+    shell,
+    studio::Studio,
+    theme::*,
+};
+use eframe::{egui::*, glow::HasContext};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        atomic::Ordering,
+        mpsc::{Receiver, Sender, channel},
+    },
+    time::{Duration, Instant},
+};
+mod confirmation;
+mod dashboard;
+mod devices;
+mod feedback;
+mod pacing;
+mod preferences;
+const TABS: [&str; 5] = ["Dashboard", "Cooling", "Lighting", "Display", "Settings"];
+
+pub struct App {
+    updates: Option<Receiver<Snapshot>>,
+    tray: Option<Tray>,
+    panel: bool,
+    cfg: Settings,
+    saved: Settings,
+    data: Snapshot,
+    dir: PathBuf,
+    demo: bool,
+    armed: bool,
+    tab: usize,
+    logo: Option<TextureHandle>,
+    status: feedback::Status,
+    profile_edits: BTreeMap<String, State>,
+    tx: Sender<String>,
+    rx: Receiver<String>,
+    fan: String,
+    light: String,
+    studio: Studio,
+    profile_name: String,
+    delete: bool,
+    history: dashboard::History,
+    last: Instant,
+    observing: bool,
+    clock: pacing::Clock,
+    startup: Option<bool>,
+    setup_pending: bool,
+    setup_message: String,
+    capture: Option<PathBuf>,
+    step: u32,
+    renderer: String,
+    glass: Option<std::sync::Arc<crate::glass::Glass>>,
+    confirm: bool,
+    since: Instant,
+    show_idle: bool,
+    rename: String,
+    profile_edit: bool,
+    renaming: bool,
+}
+fn notice(ctx: &Context, tx: &Sender<String>) -> Notice {
+    let ctx = ctx.clone();
+    let tx = tx.clone();
+    Box::new(move |s| {
+        let _ = tx.send(s);
+        ctx.request_repaint();
+    })
+}
+fn demo_data(cfg: &mut Settings) -> Snapshot {
+    let mut s = Snapshot {
+        cpu: Some(49.),
+        gpu: Some(41.),
+        liquid: Some(32.),
+        pump: Some(2310),
+        oled: true,
+        telemetry: true,
+        cpu_source: "Simulated".into(),
+        ..Default::default()
+    };
+    for (id, name, rpm) in [
+        (PUMP, "HydroShift II Pump", 2310),
+        ("1", "SL-Infinity  ·  Port 1", 920),
+        ("2", "SL-Infinity  ·  Port 2", 884),
+        ("3", "SL-Infinity  ·  Port 3", 910),
+        (P28, "P28 fan output", 1150),
+    ] {
+        s.fans.push(Output {
+            id: id.into(),
+            name: name.into(),
+            rpm: Some(rpm),
+        });
+        cfg.state.fan_assignments.insert(
+            id.into(),
+            Fan {
+                mode: 2,
+                ..Default::default()
+            },
+        );
+        if id != P28 {
+            s.lights.push((
+                if id == PUMP { RING } else { id }.into(),
+                if id == PUMP {
+                    "HydroShift II OLED Curve"
+                } else {
+                    name
+                }
+                .into(),
+            ));
+        }
+    }
+    s.lights.push((STRIMER.into(), "Strimer Plus".into()));
+    for (id, _) in &s.lights {
+        cfg.state
+            .lighting_assignments
+            .insert(id.clone(), Light::default());
+    }
+    if std::env::var_os("SILAH_CAPTURE").is_some() && std::env::args().any(|a| a == "--small") {
+        cfg.state.fan_assignments.insert(
+            PUMP.into(),
+            Fan {
+                mode: 1,
+                static_duty: 80.,
+                ..Default::default()
+            },
+        );
+        for l in cfg.state.lighting_assignments.values_mut() {
+            l.brightness = 100;
+            l.speed = 5;
+        }
+        cfg.state.screen_brightness = 100;
+        s.fans.retain(|f| f.id != P28);
+        s.fans.push(Output {
+            id: "hid:hub:4".into(),
+            name: "Unused port".into(),
+            rpm: None,
+        });
+        for id in ["/lpc/it8696e/0/control/2", "/gpu-nvidia/0/control/1"] {
+            cfg.state.fan_assignments.insert(id.into(), Fan::default());
+        }
+        cfg.state
+            .fan_aliases
+            .insert("/lpc/it8696e/0/control/2".into(), "P28 1".into());
+    }
+    cfg.state.automatic_cooling = true;
+    for (x, kind, name) in [(120., 1, "CPU"), (820., 2, "GPU"), (1620., 3, "Liquid")] {
+        for (y, k, size, color) in [(358., 0, 84., "#FF67D2FF"), (500., kind, 190., "#FFFFFFFF")] {
+            cfg.state.display_composition.layers.push(Layer {
+                kind: k,
+                name: name.into(),
+                text: name.into(),
+                x,
+                y,
+                color: color.into(),
+                font_size: size,
+                height: size * 1.15,
+                width: 590.,
+                ..Default::default()
+            });
+        }
+    }
+    cfg.profiles.push(Profile {
+        id: "demo".into(),
+        name: "Balanced".into(),
+        state: cfg.state.clone(),
+    });
+    cfg.active_profile_id = Some("demo".into());
+    s
+}
+impl App {
+    pub fn new(demo: bool, mut start: Option<Start>) -> Self {
+        let blocked = start.as_ref().is_some_and(|v| v.blocked);
+        let dir = home();
+        let (mut cfg, status) = if demo {
+            (Settings::default(), String::new())
+        } else {
+            load(&dir)
+        };
+        let data = if demo {
+            demo_data(&mut cfg)
+        } else {
+            Snapshot {
+                blocked,
+                ..Default::default()
+            }
+        };
+        let armed = !demo && !data.blocked && status.is_empty();
+        let (tx, rx) = channel();
+        let mut tab = 0;
+        let saved = cfg.clone();
+        let mut profile_edits = BTreeMap::new();
+        if let Some(d) = start.as_mut().and_then(|s| s.draft.take()) {
+            cfg = d.cfg;
+            profile_edits = d.profile_edits;
+            tab = d.tab.min(4);
+        }
+        let tray = None;
+        let logo = None;
+        let profile_name = cfg
+            .profiles
+            .iter()
+            .find(|p| Some(&p.id) == cfg.active_profile_id.as_ref())
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let capture = if demo {
+            std::env::var_os("SILAH_CAPTURE").map(PathBuf::from)
+        } else {
+            None
+        };
+        let renderer = String::new();
+        Self {
+            updates: None,
+            tray,
+            panel: start.is_some(),
+            saved,
+            cfg,
+            data,
+            dir,
+            demo,
+            armed,
+            tab,
+            logo,
+            status: feedback::Status::new(status),
+            profile_edits,
+            tx,
+            rx,
+            fan: String::new(),
+            light: String::new(),
+            studio: Studio::default(),
+            profile_name,
+            delete: false,
+            history: dashboard::History::default(),
+            observing: false,
+            clock: pacing::Clock::default(),
+            last: Instant::now() - Duration::from_secs(20),
+            startup: None,
+            setup_pending: false,
+            setup_message: String::new(),
+            capture,
+            step: 0,
+            renderer,
+            glass: None,
+            confirm: false,
+            since: Instant::now(),
+            show_idle: false,
+            rename: String::new(),
+            profile_edit: false,
+            renaming: false,
+        }
+    }
+    pub fn open(&mut self, cc: &eframe::CreationContext<'_>) {
+        let ctx = &cc.egui_ctx;
+        if self.demo && self.capture.is_none() {
+            println!(
+                "Refresh mHz {:?}",
+                cc.winit_window()
+                    .and_then(|w| w.current_monitor())
+                    .and_then(|m| m.refresh_rate_millihertz())
+            );
+        }
+        theme(ctx);
+        self.since = Instant::now();
+        if let Some(gl) = &cc.gl {
+            match crate::glass::Glass::install(ctx, gl) {
+                Ok(g) => self.glass = Some(g),
+                Err(e) => eprintln!("Glass effect unavailable: {e}"),
+            }
+        }
+        if self.demo {
+            for _ in 0..61 {
+                self.demo_tick();
+            }
+            self.last = Instant::now();
+        }
+        if !self.demo {
+            self.updates = Some(runtime::subscribe(ctx.clone(), self.tx.clone()));
+        }
+        let img = eframe::icon_data::from_png_bytes(crate::ICON).unwrap();
+        self.logo = Some(ctx.load_texture(
+            "Silah",
+            ColorImage::from_rgba_unmultiplied(
+                [img.width as usize, img.height as usize],
+                &img.rgba,
+            ),
+            TextureOptions::LINEAR,
+        ));
+        self.tray = if self.can_park() {
+            Tray::install(shell::window())
+        } else {
+            None
+        };
+        self.renderer = cc
+            .gl
+            .as_ref()
+            .map(|g| unsafe { g.get_parameter_string(eframe::glow::RENDERER) })
+            .unwrap_or_default();
+    }
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some() || self.demo && self.can_park()
+    }
+    pub fn can_park(&self) -> bool {
+        self.armed || self.demo && std::env::args().any(|v| v == "--tray-test")
+    }
+    fn set_service(&self, ctx: &Context, disable: bool) {
+        let n = notice(ctx, &self.tx);
+        std::thread::spawn(move || {
+            n(platform::lconnect(disable)
+                .map_or_else(|e| e.to_string(), |()| "L-Connect service updated".into()))
+        });
+    }
+    fn command(&self, c: Cmd) {
+        if !self.demo {
+            runtime::request(Request::Control(c));
+        }
+    }
+    fn active_index(&self) -> Option<usize> {
+        let id = self.cfg.active_profile_id.as_ref()?;
+        self.cfg.profiles.iter().position(|p| &p.id == id)
+    }
+    fn save_changes(&mut self, ctx: &Context) {
+        let mut next = self.cfg.clone();
+        let message = if let Some(i) = self.active_index() {
+            next.profiles[i].state = next.state.clone();
+            format!("Saved {}", next.profiles[i].name)
+        } else {
+            "Settings saved".into()
+        };
+        if self.apply(ctx, &next, false) {
+            self.cfg = next;
+            self.profile_edits
+                .retain(|id, _| self.cfg.profiles.iter().any(|p| p.id == *id));
+            self.status.flash(message);
+        }
+    }
+    fn switch_profile(&mut self, ctx: &Context, i: usize) {
+        let old = self.active_index().filter(|&index| {
+            self.cfg.state != self.saved.state && self.cfg.state != self.cfg.profiles[index].state
+        });
+        let mut next = self.cfg.clone();
+        let profile = &next.profiles[i];
+        next.active_profile_id = Some(profile.id.clone());
+        next.state = profile.state.clone();
+        let message = format!("Selected {}", profile.name);
+        if self.armed || self.demo {
+            // Switching profiles must not commit a pending Windows service change.
+            next.disable_l_connect_on_startup = self.saved.disable_l_connect_on_startup;
+            if !self.apply(ctx, &next, false) {
+                return;
+            }
+        }
+        // Only saved values reach the controller. Keep edits in the editor, even
+        // when the panel is closed to the tray and reopened.
+        if let Some(old) = old {
+            self.profile_edits
+                .insert(self.cfg.profiles[old].id.clone(), self.cfg.state.clone());
+        }
+        self.cfg.active_profile_id = next.active_profile_id;
+        self.cfg.state = self
+            .profile_edits
+            .remove(&next.profiles[i].id)
+            .unwrap_or(next.state);
+        self.studio.reset();
+        self.rename.clear();
+        self.status.flash(message);
+        ctx.request_repaint();
+    }
+    fn apply(&mut self, ctx: &Context, next: &Settings, send: bool) -> bool {
+        if self.data.blocked {
+            self.status
+                .error("Exit the original Silah and reopen this app first.");
+            return false;
+        }
+        if self.demo {
+            self.saved = next.clone();
+            return true;
+        }
+        let first = !self.armed;
+        if let Err(e) = save(&self.dir, next) {
+            self.status.error(format!("Could not save settings. {e}"));
+            return false;
+        }
+        let a = &next.state;
+        let b = &self.saved.state;
+        let display = first
+            || send
+            || a.display_composition != b.display_composition
+            || a.display_enabled != b.display_enabled
+            || (b.screen_brightness == 0 && a.screen_brightness > 0);
+        let brightness = a.screen_brightness != b.screen_brightness;
+        if (first && next.disable_l_connect_on_startup)
+            || self.saved.disable_l_connect_on_startup != next.disable_l_connect_on_startup
+        {
+            self.set_service(ctx, next.disable_l_connect_on_startup);
+        }
+        self.armed = true;
+        if first {
+            self.tray = Tray::install(shell::window());
+        }
+        self.saved = next.clone();
+        self.command(Cmd::Sync(Box::new(a.clone())));
+        if display {
+            runtime::request(Request::Display(runtime::display_action(a, send)));
+        } else if brightness && a.display_enabled {
+            runtime::request(Request::Display(Action::Brightness(a.screen_brightness)));
+        }
+        true
+    }
+    fn restore(&mut self) {
+        self.cfg = self.saved.clone();
+        self.studio.reset();
+        self.profile_name = self
+            .cfg
+            .profiles
+            .iter()
+            .find(|p| Some(&p.id) == self.cfg.active_profile_id.as_ref())
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        self.delete = false;
+        self.profile_edit = false;
+        self.rename.clear();
+        self.status.flash("Changes reverted");
+    }
+    fn chrome(&mut self, ui: &mut Ui, r: Rect) {
+        let p = ui.painter().clone();
+        let right = r.right();
+        p.image(
+            self.logo.as_ref().unwrap().id(),
+            Rect::from_center_size(pos2(44., 37.), Vec2::splat(39.)),
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+        label(ui, pos2(71., 37.), "Silah", 22., TEXT);
+        let nav = Rect::from_center_size(pos2(r.center().x, 37.), vec2(516., 48.));
+        pane(ui, nav, 24., 0.62);
+        let x = ui.ctx().animate_value_with_time(
+            Id::unique("tab-x"),
+            self.tab.min(3) as f32,
+            ui.style().animation_time,
+        );
+        if self.tab < 4 {
+            let a = Rect::from_min_size(nav.min + vec2(4. + x * 127., 4.), vec2(127., 40.));
+            p.rect_filled(a, 21, Color32::from_rgba_unmultiplied(76, 205, 255, 45));
+            p.rect_stroke(
+                a,
+                21,
+                (1., Color32::from_rgba_unmultiplied(129, 226, 255, 90)),
+                StrokeKind::Inside,
+            );
+        }
+        for (i, &name) in TABS.iter().enumerate() {
+            let rect = if i < 4 {
+                Rect::from_min_size(nav.min + vec2(4. + i as f32 * 127., 4.), vec2(127., 40.))
+            } else {
+                Rect::from_center_size(pos2(right - 173., 37.), Vec2::splat(40.))
+            };
+            let sel = self.tab == i;
+            let response = hit(ui, rect, name, name, sel);
+            let a = ui.ctx().animate_bool(
+                response.id.with("hot"),
+                response.hovered() || response.has_focus(),
+            );
+            if !sel || i == 4 {
+                p.rect_filled(
+                    rect,
+                    20,
+                    Color32::from_white_alpha(if sel { 25 } else { (a * 14.) as u8 }),
+                );
+            }
+            if response.has_focus() {
+                p.rect_stroke(rect, 20, (1., BLUE), StrokeKind::Inside);
+            }
+            let c = if sel {
+                BLUE
+            } else {
+                DIM.lerp_to_gamma(TEXT, a)
+            };
+            if i < 4 {
+                let shift = if i == 0 { 0. } else { 9. };
+                icon(&p, rect.left_center() + vec2(21. + shift, 0.), i, c);
+                label(ui, rect.left_center() + vec2(39. + shift, 0.), name, 14., c);
+            } else {
+                icon(&p, rect.center(), 4, c);
+                response.clone().on_hover_text("Settings");
+            }
+            if response.clicked() {
+                self.go(i)
+            }
+        }
+        p.vline(right - 147., 25.0..=49., (1., LINE));
+        let (c, mode) = if self.demo {
+            (BLUE, "Simulated readings")
+        } else if self.data.blocked {
+            (GOLD, "Devices in use")
+        } else if !self.armed {
+            (GOLD, "Read only")
+        } else if self.data.telemetry {
+            (MINT, "Direct USB")
+        } else {
+            (GOLD, "Disconnected")
+        };
+        let title = if self.tab == 3 {
+            "Display studio"
+        } else {
+            TABS[self.tab]
+        };
+        p.text(pos2(29., 107.), Align2::LEFT_CENTER, title, bold(26.), TEXT);
+        let mut top = split(
+            ui,
+            Rect::from_min_max(pos2(right - 540., 85.), pos2(right - 29., 129.)),
+            "toolbar",
+        );
+        let mut dirty = self.cfg != self.saved;
+        top.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !self.data.blocked {
+                if !self.armed && !self.demo {
+                    if primary(ui, "Take control")
+                        .on_hover_text("Review settings before enabling hardware control")
+                        .clicked()
+                    {
+                        self.confirm = true
+                    }
+                } else {
+                    let active = self.active_index();
+                    let can_save = dirty
+                        || active.is_some_and(|i| self.cfg.profiles[i].state != self.cfg.state);
+                    let hint = active.map_or_else(
+                        || "Save settings  ·  Ctrl+S".to_owned(),
+                        |i| format!("Save changes to {}  ·  Ctrl+S", self.cfg.profiles[i].name),
+                    );
+                    if save_button(ui, can_save).on_hover_text(hint).clicked() {
+                        self.save_changes(ui.ctx());
+                        dirty = self.cfg != self.saved;
+                    }
+                }
+            }
+            if dirty && button(ui, "Revert").clicked() {
+                self.restore();
+                dirty = false;
+            }
+        });
+        if self.confirm {
+            self.confirm_control(ui.ctx());
+        }
+        for (i, name) in ["Minimize", "Maximize or restore", "Close"]
+            .iter()
+            .enumerate()
+        {
+            let rect =
+                Rect::from_min_size(pos2(right - 139. + i as f32 * 42., 17.), vec2(42., 40.));
+            let resp = ui.interact(rect, ui.scope_id().with(name), Sense::click());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, *name));
+            let (hover, down) = shell::maximize_feedback();
+            let hot = motion(
+                ui,
+                resp.id.with("hot"),
+                resp.hovered() || resp.has_focus() || i == 1 && (hover || down),
+            );
+            if hot > 0. {
+                p.rect_filled(
+                    rect,
+                    7,
+                    if i == 2 {
+                        Color32::from_rgb(181, 54, 74)
+                    } else {
+                        FIELD
+                    }
+                    .gamma_multiply(hot),
+                );
+            }
+            icon(&p, rect.center(), 8 + i, DIM.lerp_to_gamma(TEXT, hot));
+            if resp.clicked() {
+                let max = ui
+                    .ctx()
+                    .input(|i| i.viewport().maximized.unwrap_or_default());
+                ui.ctx().send_viewport_cmd(match i {
+                    0 => ViewportCommand::Minimized(true),
+                    1 => ViewportCommand::Maximized(!max),
+                    _ => ViewportCommand::Close,
+                })
+            }
+        }
+        let msg = if self.data.blocked {
+            "Another Silah instance owns the devices. Exit it and reopen this build to take control."
+        } else {
+            self.status.text(ui.ctx(), Instant::now())
+        };
+        let bar = Rect::from_min_max(pos2(0., r.bottom() - 40.), r.max);
+        let y = bar.center().y;
+        p.circle_filled(pos2(33., y), 3.5, c);
+        let state = p.text(
+            pos2(46., y),
+            Align2::LEFT_CENTER,
+            mode,
+            FontId::proportional(13.),
+            c,
+        );
+        let mut end = right - 28.;
+        if dirty {
+            end = p
+                .text(
+                    pos2(end, y),
+                    Align2::RIGHT_CENTER,
+                    "Unsaved changes",
+                    bold(13.),
+                    GOLD,
+                )
+                .left()
+                - 18.;
+        }
+        if !msg.is_empty() {
+            let x = state.right() + 18.;
+            p.vline(x, y - 8.0..=y + 8., (1., LINE));
+            let mut content = split(
+                ui,
+                Rect::from_min_max(pos2(x + 16., bar.top()), pos2(end, bar.bottom())),
+                "status",
+            );
+            content.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(RichText::new(msg).color(DIM).size(13.)).truncate())
+                    .on_hover_text(msg);
+            });
+        }
+    }
+    fn go(&mut self, i: usize) {
+        if self.tab != i {
+            self.tab = i;
+            self.since = Instant::now();
+        }
+    }
+    pub fn test_input(&mut self, ctx: &Context, raw: &mut RawInput) {
+        if self.capture.is_some() && self.tab == 4 && self.step < 1000 {
+            raw.events.push(Event::PointerMoved(pos2(73., 293.)));
+        }
+        if self.confirm || self.capture.is_none() || self.step != 1000 && self.step != 1001 {
+            return;
+        }
+        let next = self.tab + 1;
+        let r = raw.screen_rect.unwrap_or_else(|| ctx.content_rect());
+        let pos = pos2(
+            if next == 4 {
+                r.right() - 173.
+            } else {
+                r.center().x - 190.5 + 127. * next as f32
+            },
+            37.,
+        );
+        raw.events.push(Event::PointerMoved(pos));
+        raw.events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: self.step == 1000,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    fn capture(&mut self, ctx: &Context) {
+        let Some(dir) = &self.capture else { return };
+        self.step += 1;
+        if self.step == 5 && self.since.elapsed() < Duration::from_millis(275) {
+            self.step = 4;
+        }
+        if self.step == 5 {
+            let name = if self.confirm {
+                "TakeControl"
+            } else {
+                TABS[self.tab]
+            };
+            let file = dir.join(format!("{name}.png"));
+            let n = notice(ctx, &self.tx);
+            ctx.request_screenshot(move |im| {
+                let _ = image::save_buffer(
+                    file,
+                    im.as_raw(),
+                    im.width() as u32,
+                    im.height() as u32,
+                    image::ColorType::Rgba8,
+                );
+                n("@captured".to_owned());
+            });
+        }
+        if matches!(self.tab, 0 | 4) && std::env::args().any(|a| a == "--small") {
+            self.data.cpu = None;
+            self.data.cpu_source = "Setup needed".into();
+        }
+        if self.step == 1000 && self.confirm {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if self.step == 1000 && self.tab == 4 {
+            self.go(0);
+            self.confirm = true;
+            self.step = 0;
+            if std::env::args().any(|a| a == "--small") {
+                self.cfg.disable_l_connect_on_startup = true;
+                self.cfg.state.motherboard_headers = true;
+            }
+        }
+        if self.step == 1002 {
+            self.step = 0;
+            if self.tab == 2 {
+                self.studio.select_first();
+            }
+        }
+        if self.step > 150 && self.step < 999 {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        ctx.request_repaint();
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.panel {
+            let resume =
+                self.can_park() && self.has_tray() && !platform::EXIT.load(Ordering::Acquire);
+            runtime::request(Request::Closed(resume.then(|| Draft {
+                cfg: std::mem::take(&mut self.cfg),
+                tab: self.tab,
+                profile_edits: std::mem::take(&mut self.profile_edits),
+            })));
+        }
+    }
+}
+impl eframe::App for App {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(gl), Some(g)) = (gl, self.glass.take()) {
+            g.destroy(gl)
+        }
+    }
+    fn raw_input_hook(&mut self, ctx: &Context, raw: &mut RawInput) {
+        if self.capture.is_none()
+            && !raw
+                .viewports
+                .get(&raw.viewport_id)
+                .is_some_and(|v| v.minimized == Some(true))
+        {
+            self.clock.pace(&mut raw.time);
+        }
+        self.test_input(ctx, raw);
+    }
+
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
+    fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.clock.refresh(frame);
+        // Keep active cooling reachable via the taskbar if Explorer is unavailable.
+        if self.armed
+            && self.tray.is_none()
+            && ctx.input(|i| i.viewport().close_requested())
+            && !platform::EXIT.load(Ordering::Acquire)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            self.status
+                .error("Tray unavailable. Use Exit Silah in Settings to quit.");
+        }
+        let observe = self.tab == 0 && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if observe != self.observing {
+            self.observing = observe;
+            self.command(Cmd::Observe(observe));
+        }
+        if let Some(rx) = &self.updates {
+            while let Ok(s) = rx.try_recv() {
+                if s.sample != self.data.sample {
+                    dashboard::record(&mut self.history, &s);
+                    self.last = Instant::now();
+                }
+                self.data = s;
+            }
+        }
+        for msg in self.rx.try_iter() {
+            if msg == "@captured" {
+                self.step = 999;
+            } else if let Some(result) = msg.strip_prefix("@sensor-setup:") {
+                self.setup_pending = false;
+                self.setup_message = result.into();
+                self.status.flash(result);
+            } else {
+                self.status.notice(msg);
+            }
+        }
+        if self.demo && self.last.elapsed() >= Duration::from_millis(750) {
+            self.last = Instant::now();
+            self.demo_tick();
+        }
+        if (self.armed || self.demo)
+            && !self.confirm
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S))
+        {
+            self.save_changes(ctx);
+        }
+        if !self.confirm && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+            self.command(Cmd::Refresh);
+            self.studio.clear_textures();
+            self.status.flash("Refreshing devices and media…");
+        }
+        self.capture(ctx);
+    }
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        if !self.panel && self.demo && self.capture.is_none() {
+            println!("Frame {} {:.6}", self.tab, ui.input(|i| i.time));
+        }
+        let ctx = ui.ctx().clone();
+        shell::pointer::update(&ctx);
+        shell::set_caption_state(self.confirm, ctx.zoom_factor());
+        CentralPanel::no_frame().show(ui, |ui| {
+            let r = ui.max_rect();
+            let radius = shell::corner_radius(&ctx);
+            crate::glass::advance(ui);
+            pane(ui, r, radius, -1.);
+            self.chrome(ui, r);
+            if self.demo && ctx.input(|i| i.focused) {
+                ctx.request_repaint_after(
+                    Duration::from_millis(750).saturating_sub(self.last.elapsed()),
+                );
+            }
+            let body = Rect::from_min_max(pos2(28., 141.), r.max - vec2(28., 46.));
+            let mut page = split(ui, body, self.tab);
+            let mut jog = (0, 0);
+            // Display and Settings have independently scrolling side panels.
+            // Keep the canvas fixed so a wheel gesture can't move the whole page.
+            let tab = self.tab;
+            let mut content = |ui: &mut Ui| match tab {
+                0 => self.dashboard(ui),
+                1 | 2 => self.devices(ui, tab == 2),
+                3 => {
+                    let mut error = String::new();
+                    let (send, hold) = self.studio.ui(
+                        ui,
+                        &mut self.cfg.state,
+                        &self.data,
+                        self.armed || self.demo,
+                        &mut error,
+                    );
+                    if !error.is_empty() {
+                        self.status.error(error);
+                    }
+                    jog = hold;
+                    if send && self.apply(ui.ctx(), &self.cfg.clone(), true) && !self.demo {
+                        self.status.expect_display();
+                    }
+                }
+                _ => self.settings(ui),
+            };
+            if (tab == 4 && body.height() >= 462.) || (tab == 3 && body.height() >= 460.) {
+                content(&mut page);
+            } else {
+                ScrollArea::vertical()
+                    .id_salt(tab)
+                    .auto_shrink([false, false])
+                    .show(&mut page, content);
+            }
+            if !ctx.input(|i| i.focused) {
+                jog = (0, 0)
+            }
+            if self.studio.jog != jog {
+                self.command(Cmd::Jog(jog.0, jog.1));
+                self.studio.jog = jog;
+            }
+        });
+    }
+}
+fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
+    let (r, _) = ui.allocate_exact_size(
+        vec2(
+            ui.available_width(),
+            (ui.available_height() - 56.).clamp(152., 350.),
+        ),
+        Sense::hover(),
+    );
+    let p = ui.painter().clone();
+    p.rect_filled(r, 12, Color32::from_black_alpha(86));
+    let b = Rect::from_min_max(r.min + vec2(45., 18.), r.max - vec2(21., 30.));
+    let lo = points
+        .first()
+        .map_or(20., |p| p.temperature.min(20.))
+        .clamp(0., 20.);
+    let hi = points
+        .last()
+        .map_or(50., |p| p.temperature.max(50.))
+        .min(120.);
+    let x = |t: f32| remap_clamp(t, lo..=hi, b.x_range());
+    let y = |d: f32| remap_clamp(d, 20.0..=100., b.bottom()..=b.top());
+    for d in (20..=100).step_by(20) {
+        let h = y(d as f32);
+        p.hline(b.x_range(), h, (1., LINE));
+        p.text(
+            pos2(b.left() - 8., h),
+            Align2::RIGHT_CENTER,
+            format!("{d}%"),
+            FontId::proportional(11.),
+            DIM,
+        );
+    }
+    for i in 0..=6 {
+        let v = lo + (hi - lo) * i as f32 / 6.;
+        p.text(
+            pos2(x(v), b.bottom() + 15.),
+            Align2::CENTER_CENTER,
+            format!("{v:.0}°"),
+            FontId::proportional(11.),
+            DIM,
+        );
+    }
+    if let Some(t) = temp {
+        p.vline(x(t), b.y_range(), (1., MINT));
+    }
+    let mut prev = None;
+    let mut del = None;
+    for i in 0..points.len() {
+        let dot = pos2(x(points[i].temperature), y(points[i].duty));
+        let a = ui
+            .interact(
+                Rect::from_center_size(dot, vec2(21., 21.)),
+                ui.scope_id().with(i),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::Grab);
+        if let Some(q) = prev {
+            dashboard::fill_under(&p, q, dot, b.bottom(), BLUE);
+            p.line_segment([q, dot], (2.5, BLUE));
+        }
+        let hot = motion(
+            ui,
+            a.id.with("hot"),
+            a.hovered() || a.dragged() || a.has_focus(),
+        );
+        p.circle_filled(dot, 5. + hot * 2., BLUE);
+        p.circle_filled(dot, 2., BG);
+        prev = Some(dot);
+        if a.dragged()
+            && let Some(pos) = a.interact_pointer_pos()
+        {
+            let min = if i == 0 {
+                0.
+            } else {
+                points[i - 1].temperature + 1.
+            };
+            let max = points.get(i + 1).map_or(120., |v| v.temperature - 1.);
+            if min <= max {
+                points[i].temperature = remap_clamp(pos.x, b.x_range(), lo..=hi)
+                    .round()
+                    .clamp(min, max)
+            }
+            points[i].duty = remap_clamp(pos.y, b.y_range(), 100.0..=20.).round();
+        }
+        a.context_menu(|ui| {
+            ui.add(
+                DragValue::new(&mut points[i].temperature)
+                    .range(0.0..=120.)
+                    .suffix(" °C"),
+            );
+            ui.add(
+                DragValue::new(&mut points[i].duty)
+                    .range(20.0..=100.)
+                    .suffix("%"),
+            );
+            if points.len() > 2 && button(ui, "Remove point").clicked() {
+                del = Some(i);
+                ui.close();
+            }
+        });
+        a.on_hover_text(format!(
+            "{}°C   ·   {}%    Right-click to edit",
+            points[i].temperature, points[i].duty
+        ));
+    }
+    if let Some(i) = del {
+        points.remove(i);
+    }
+    points.sort_by(|a, b| a.temperature.total_cmp(&b.temperature));
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    struct Preview {
+        app: App,
+        ctx: Context,
+    }
+    impl Preview {
+        fn new() -> Self {
+            let ctx = Context::default();
+            theme(&ctx);
+            let mut app = App::new(true, None);
+            app.logo = Some(ctx.load_texture(
+                "logo",
+                ColorImage::filled([1, 1], BLUE),
+                TextureOptions::LINEAR,
+            ));
+            Self { app, ctx }
+        }
+        fn cycle(&mut self, tab: usize, events: Vec<Event>) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1240., 670.))),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                CentralPanel::no_frame().show(ui, |ui| {
+                    if app.confirm {
+                        app.confirm_control(ui.ctx());
+                    } else if tab == 3 {
+                        app.studio
+                            .ui(ui, &mut app.cfg.state, &app.data, true, &mut String::new());
+                    } else {
+                        app.devices(ui, tab == 2);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        }
+        fn click(&mut self, tab: usize, x: f32, y: f32) {
+            self.cycle(tab, vec![]);
+            let pos = pos2(x, y);
+            for pressed in [true, false] {
+                self.cycle(
+                    tab,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        }
+        fn two_profiles() -> Self {
+            let mut p = Self::new();
+            let mut quiet = p.app.cfg.profiles[0].clone();
+            quiet.id = "quiet".into();
+            quiet.name = "Quiet".into();
+            quiet.state.screen_brightness = 37;
+            quiet.state.automatic_cooling = false;
+            p.app.cfg.profiles.push(quiet);
+            p.app.saved = p.app.cfg.clone();
+            p
+        }
+    }
+    #[test]
+    fn draft_matching_the_next_profile_is_preserved() {
+        let mut p = Preview::two_profiles();
+        p.app.cfg.state = p.app.cfg.profiles[1].state.clone();
+        let draft = p.app.cfg.state.clone();
+        p.app.switch_profile(&p.ctx, 1);
+        p.app.switch_profile(&p.ctx, 0);
+        assert_eq!(p.app.cfg.state, draft);
+        assert_ne!(p.app.saved.state, draft);
+    }
+    #[test]
+    fn motherboard_names_require_an_expanded_section_and_enabled_headers() {
+        for (width, scale) in [(924., 1.), (1184., 1.5), (924., 2.)] {
+            let mut p = Preview::new();
+            p.ctx.set_pixels_per_point(scale);
+            p.ctx.all_styles_mut(|s| s.animation_time = 0.);
+            let state = &mut p.app.cfg.state;
+            state
+                .fan_aliases
+                .insert("/lpc/example".into(), "Header A".into());
+            state.fan_aliases.insert(PUMP.into(), "USB pump".into());
+            let aliases = state.fan_aliases.clone();
+            let mut render = |click: Option<Pos2>| {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 625.))),
+                    ..Default::default()
+                };
+                if let Some(pos) = click {
+                    input.events.push(Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        input.events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                let mut out = p.ctx.run_ui(input, |ui| {
+                    CentralPanel::no_frame().show(ui, |ui| p.app.settings(ui));
+                });
+                out.textures_delta.clear();
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => {
+                            Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                        }
+                        _ => None,
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            render(None);
+            let closed = render(None);
+            assert!(!closed.contains_key("Motherboard fan control"));
+            render(Some(closed["Advanced cooling"]));
+            render(None);
+            let open = render(None);
+            assert!(!open.keys().any(|s| s.starts_with("Saved fans")));
+            let toggle = open["Motherboard fan control"] - vec2(132., 0.);
+            render(Some(toggle));
+            assert!(render(None).contains_key("Saved fans   ·   Header A"));
+            render(Some(toggle));
+            assert!(!render(None).keys().any(|s| s.starts_with("Saved fans")));
+            assert_eq!(p.app.cfg.state.fan_aliases, aliases);
+            assert!(!p.app.cfg.state.motherboard_headers);
+        }
+    }
+    #[test]
+    fn switching_activates_saved_values_and_keeps_each_profiles_draft_separate() {
+        let mut p = Preview::two_profiles();
+        let original = p.app.saved.profiles[0].clone();
+        p.app.cfg.state.screen_brightness = 63;
+        p.app.cfg.disable_l_connect_on_startup = true;
+        p.app.switch_profile(&p.ctx, 1);
+        assert_eq!(p.app.saved.active_profile_id.as_deref(), Some("quiet"));
+        assert_eq!(p.app.saved.state, p.app.cfg.profiles[1].state);
+        assert_eq!(p.app.saved.profiles[0], original);
+        assert!(!p.app.saved.disable_l_connect_on_startup);
+        assert!(p.app.cfg.disable_l_connect_on_startup);
+        p.app.cfg.state.screen_brightness = 25;
+        p.app.save_changes(&p.ctx);
+        assert_eq!(p.app.saved.profiles[1].state.screen_brightness, 25);
+        assert_eq!(p.app.saved.profiles[0], original);
+        p.app.switch_profile(&p.ctx, 0);
+        assert_eq!(p.app.saved.state, original.state);
+        assert_eq!(p.app.cfg.state.screen_brightness, 63);
+        p.app.restore();
+        assert_eq!(p.app.cfg.state, original.state);
+    }
+    #[test]
+    fn selection_cannot_take_control_or_commit_a_failed_save() {
+        let mut p = Preview::two_profiles();
+        p.app.demo = false;
+        let initial = p.app.saved.clone();
+        p.app.switch_profile(&p.ctx, 1);
+        assert_eq!(p.app.saved, initial);
+        assert!(!p.app.armed);
+        assert_eq!(p.app.cfg.active_profile_id.as_deref(), Some("quiet"));
+        p.app.restore();
+        p.app.armed = true;
+        // A file cannot be a settings directory. Fail before dispatching any command.
+        p.app.dir = std::env::current_exe().unwrap();
+        p.app.switch_profile(&p.ctx, 1);
+        assert_eq!(p.app.cfg, initial);
+        p.app.cfg.state.screen_brightness = 44;
+        p.app.save_changes(&p.ctx);
+        assert_eq!(p.app.saved, initial);
+        assert_eq!(p.app.cfg.profiles, initial.profiles);
+        assert_eq!(p.app.cfg.state.screen_brightness, 44);
+    }
+    #[test]
+    fn dashboard_selection_and_toolbar_save_work_in_one_click_each() {
+        let mut p = Preview::two_profiles();
+        let render = |p: &mut Preview, pos: Option<Pos2>, label: &str| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1240., 810.))),
+                ..Default::default()
+            };
+            if let Some(pos) = pos {
+                input.events.push(Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+            let mut out = p.ctx.run_ui(input, |ui| {
+                CentralPanel::no_frame().show(ui, |ui| {
+                    let r = ui.max_rect();
+                    p.app.chrome(ui, r);
+                    let mut page = split(
+                        ui,
+                        Rect::from_min_max(pos2(28., 141.), r.max - vec2(28., 46.)),
+                        0,
+                    );
+                    p.app.dashboard(&mut page);
+                });
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+        };
+        let combo = render(&mut p, None, "Balanced").unwrap();
+        render(&mut p, Some(combo), "Quiet");
+        let quiet = render(&mut p, None, "Quiet").unwrap();
+        render(&mut p, Some(quiet), "Save");
+        assert_eq!(p.app.saved.active_profile_id.as_deref(), Some("quiet"));
+        assert_eq!(p.app.saved.state.screen_brightness, 37);
+        p.app.cfg.state.screen_brightness = 49;
+        let save = render(&mut p, None, "Save").unwrap();
+        assert!(save.y < 140.);
+        render(&mut p, Some(save), "Save");
+        assert_eq!(p.app.saved.profiles[1].state.screen_brightness, 49);
+        assert_eq!(p.app.cfg, p.app.saved);
+    }
+    #[test]
+    fn dismissing_the_confirmation_preserves_the_draft() {
+        let mut p = Preview::new();
+        p.app.cfg.state.screen_brightness = 43;
+        let saved = p.app.saved.clone();
+        p.app.confirm = true;
+        p.cycle(0, vec![]);
+        p.cycle(
+            0,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!p.app.confirm);
+        p.app.confirm = true;
+        p.cycle(0, vec![]);
+        p.click(0, 50., 100.);
+        assert!(!p.app.confirm);
+        assert_eq!(p.app.saved, saved);
+        assert_eq!(p.app.cfg.state.screen_brightness, 43);
+    }
+    #[test]
+    fn cooling_renames_in_header_with_enter_and_escape() {
+        let mut p = Preview::new();
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        p.click(1, 1045., 42.);
+        assert_eq!(p.app.rename, PUMP);
+        p.cycle(1, vec![]);
+        p.cycle(1, vec![Event::Text("Main".into())]);
+        assert_eq!(p.app.cfg.state.fan_aliases[PUMP], "Main");
+        p.cycle(1, vec![key(Key::Escape)]);
+        assert!(p.app.rename.is_empty());
+        assert_eq!(p.app.cfg.state.fan_aliases, p.app.saved.state.fan_aliases);
+        p.click(1, 1045., 42.);
+        p.cycle(1, vec![]);
+        p.cycle(1, vec![Event::Text("Pump A".into())]);
+        p.cycle(1, vec![key(Key::Enter)]);
+        assert!(p.app.rename.is_empty());
+        assert_eq!(p.app.cfg.state.fan_aliases[PUMP], "Pump A");
+    }
+    #[test]
+    fn cooling_and_lighting_edit_only_the_draft() {
+        let mut p = Preview::new();
+        p.click(1, 800., 165.);
+        assert_eq!(p.app.cfg.state.fan_assignments[PUMP].mode, 1);
+        assert_eq!(p.app.saved.state.fan_assignments[PUMP].mode, 2);
+        p.click(1, 1055., 300.);
+        assert!(p.app.cfg.state.fan_assignments[PUMP].static_duty > 60.);
+        p.click(2, 916., 164.);
+        assert_eq!(p.app.cfg.state.lighting_assignments[RING].effect, 1);
+        p.app.restore();
+        assert_eq!(p.app.cfg, p.app.saved);
+    }
+    #[test]
+    fn idle_port_accordion_selects_without_mutating_assignments() {
+        let mut p = Preview::new();
+        p.app.data.fans.truncate(1);
+        p.app.data.fans.push(Output {
+            id: "empty".into(),
+            name: "Unused".into(),
+            rpm: None,
+        });
+        p.click(1, 95., 145.);
+        assert!(p.app.show_idle);
+        p.click(1, 95., 199.);
+        assert_eq!(p.app.fan, "empty");
+        p.click(1, 95., 145.);
+        p.cycle(1, vec![]);
+        assert!(!p.app.show_idle);
+        assert_eq!(p.app.fan, PUMP);
+        assert_eq!(p.app.cfg, p.app.saved);
+    }
+    #[test]
+    fn dragging_a_layer_changes_the_stack() {
+        let mut p = Preview::new();
+        let start = pos2(97., 212.);
+        let end = pos2(97., 314.);
+        p.cycle(3, vec![]);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        p.cycle(3, vec![Event::PointerMoved(start), button(start, true)]);
+        p.cycle(3, vec![Event::PointerMoved(start + vec2(0., 14.))]);
+        p.cycle(3, vec![Event::PointerMoved(end)]);
+        p.cycle(3, vec![button(end, false)]);
+        assert_eq!(p.app.cfg.state.display_composition.layers[0].kind, 1);
+    }
+    #[test]
+    fn layer_actions_select_duplicate_and_undo() {
+        let mut p = Preview::new();
+        p.click(3, 97., 212.);
+        p.click(3, 158., 635.);
+        assert_eq!(p.app.cfg.state.display_composition.layers.len(), 7);
+        p.click(3, 815., 144.);
+        assert_eq!(p.app.cfg.state.display_composition.layers.len(), 6);
+    }
+}

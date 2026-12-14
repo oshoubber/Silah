@@ -1,0 +1,78 @@
+name: Windows release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: silah-windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check for a new package version
+        id: version
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq 'silah').version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric Silah version.' }
+          $tag = "v$version"
+          $existing = git tag --list 'v*' | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' }
+          if ($LASTEXITCODE) { throw 'Could not list versions.' }
+          if ($existing | Where-Object { [version]$_.Substring(1) -ge [version]$version }) {
+            Write-Host "$tag is already tagged or superseded. Skipping publication."
+          } else {
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Set up Rust and fetch locked dependencies
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE) { throw 'Rust installation failed.' }
+          rustup default stable
+          if ($LASTEXITCODE) { throw 'Could not select stable Rust.' }
+          cargo fetch --locked
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run headless tests
+        run: cargo test --locked --offline
+      - name: Lint
+        run: cargo clippy --locked --offline --all-targets -- -D warnings
+
+      - name: Package and verify Windows x64
+        if: steps.version.outputs.tag
+        run: ./package.ps1
+
+      - name: Publish the EXE, ZIP and checksums
+        if: steps.version.outputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $version = (Get-Item dist/Silah.exe).VersionInfo.ProductVersion
+          if ("v$version" -ne $env:TAG) { throw 'Unexpected executable version.' }
+          $notes = @'
+          Download **Silah.exe** for Windows x64, or extract the same executable from **Silah-win-x64.zip**. No installation is required. Both downloads are unsigned. Compare the SHA-256 hash with SHA256SUMS.txt before running.
+
+          Exit older copies before launching. Review fan assignments before enabling control. The CPU sensor is optional and requires Windows approval.
+          '@
+          gh release create $env:TAG dist/Silah.exe target/portable/Silah-win-x64.zip target/portable/SHA256SUMS.txt --title "Silah $version" --notes $notes --generate-notes --target $env:GITHUB_SHA --latest

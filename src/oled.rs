@@ -1,0 +1,711 @@
+use crate::{
+    controller::Notice,
+    media,
+    model::*,
+    usb::{OLED, Usb, locate, paths},
+};
+use std::{
+    fs::File,
+    io::{self, Read, Seek},
+    ptr::{null, null_mut},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender, TryRecvError},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows_sys::Win32::Security::Cryptography::*;
+
+// Match the original ProtocolPackets timestamp: UTC milliseconds relative
+// to yesterday's local calendar date, fixed for the lifetime of the session.
+// Recomputing time-of-day per packet used to jump backwards at midnight UTC.
+fn timestamp() -> u32 {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::{
+            SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime},
+            Time::SystemTimeToFileTime,
+        },
+    };
+    const DAY: u64 = 86_400_000;
+    static EPOCH: OnceLock<u64> = OnceLock::new();
+    let millis = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) / 10_000;
+    let mut now = FILETIME::default();
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    let now = millis(now);
+    let base = EPOCH.get_or_init(|| {
+        let mut date = SYSTEMTIME::default();
+        let mut local = FILETIME::default();
+        unsafe { GetLocalTime(&mut date) };
+        let today = if unsafe { SystemTimeToFileTime(&date, &mut local) } != 0 {
+            millis(local)
+        } else {
+            now
+        };
+        (today / DAY - 1) * DAY
+    });
+    now.wrapping_sub(*base) as u32
+}
+
+// The display requires DES-CBC/PKCS7 for the first 500 bytes of a 512-byte
+// header. This is device framing only. The payload stays in the same allocation.
+fn packet(cmd: u8, value: u8, payload: &[u8], last: bool, tick: u32) -> io::Result<Vec<u8>> {
+    packet_at(cmd, value, payload, last, tick, timestamp())
+}
+fn packet_at(
+    cmd: u8,
+    value: u8,
+    payload: &[u8],
+    last: bool,
+    tick: u32,
+    time: u32,
+) -> io::Result<Vec<u8>> {
+    let mut plain = [0u8; 500];
+    plain[0] = cmd;
+    plain[2..4].copy_from_slice(&[0x1a, 0x6d]);
+    plain[4..8].copy_from_slice(&time.to_le_bytes());
+    if payload.is_empty() {
+        plain[8] = value
+    } else {
+        plain[8..12].copy_from_slice(&(payload.len() as u32).to_be_bytes())
+    }
+    if cmd == 0x79 {
+        plain[12] = last as u8;
+        plain[13] = 1;
+        plain[14..18].copy_from_slice(&tick.to_be_bytes())
+    }
+    let mut out = vec![0; 512 + payload.len()];
+    let mut iv = *b"slv3tuzx";
+    // Windows CNG owns the key storage. Output includes four bytes of padding.
+    unsafe {
+        let mut alg = null_mut();
+        let mut key = null_mut();
+        let mut size = 0;
+        if BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_DES_ALGORITHM, null(), 0) < 0 {
+            return Err(io::Error::other("OLED header codec unavailable"));
+        }
+        let ok = BCryptGenerateSymmetricKey(alg, &mut key, null_mut(), 0, iv.as_ptr(), 8, 0) >= 0
+            && BCryptEncrypt(
+                key,
+                plain.as_ptr(),
+                500,
+                null(),
+                iv.as_mut_ptr(),
+                8,
+                out.as_mut_ptr(),
+                504,
+                &mut size,
+                BCRYPT_BLOCK_PADDING,
+            ) >= 0;
+        if !key.is_null() {
+            BCryptDestroyKey(key);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+        if !ok || size != 504 {
+            return Err(io::Error::other("OLED header encoding failed"));
+        }
+    }
+    out[510..512].copy_from_slice(&[0xa1, 0x1a]);
+    out[512..].copy_from_slice(payload);
+    Ok(out)
+}
+fn send(dev: &Usb, code: u8, value: u8, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let timeout = match code {
+        0x7b => 1000,
+        0x11 | 0x7a => 1500,
+        _ if bytes.is_empty() => 2000,
+        _ => 5000,
+    };
+    dev.exchange_oled(&packet(code, value, bytes, false, 0)?, code, timeout)
+        .map_err(|e| {
+            let operation = match code {
+                0x34 => "switch from the built-in clock",
+                0x67 => "clear the previous overlay",
+                0x0e => "set brightness",
+                _ => "update the display",
+            };
+            io::Error::new(
+                e.kind(),
+                format!("OLED couldn't {operation} (0x{code:02X}). {e}"),
+            )
+        })
+}
+
+fn open_display() -> io::Result<Usb> {
+    let devices = paths(false);
+    let path = locate(&devices, OLED).ok_or_else(|| io::Error::other("OLED disconnected"))?;
+    Usb::try_open(path, 512)
+        .map_err(|e| io::Error::new(e.kind(), format!("Cannot open OLED ({e})")))
+}
+
+// Retry only setup commands. Never replay a video chunk whose delivery is
+// uncertain. Media preparation happens once before opening this session.
+fn start_display<D>(
+    brightness: u8,
+    mut open: impl FnMut() -> io::Result<D>,
+    mut command: impl FnMut(&D, u8, u8) -> io::Result<()>,
+    mut wait: impl FnMut(Duration) -> bool,
+) -> io::Result<Option<D>> {
+    let mut delays = [750, 2500].into_iter();
+    loop {
+        let attempt = (|| {
+            let mut dev = open()?;
+            // A display with no stream may ignore Stop. Like the original app,
+            // discard the failed handle before asking it to disable the clock.
+            if command(&dev, 0x7b, 0).is_err() {
+                drop(dev);
+                dev = open()?;
+            }
+            command(&dev, 0x34, 0)?;
+            for code in [0x68, 0x67] {
+                if command(&dev, code, 0).is_err() {
+                    drop(dev);
+                    dev = open()?;
+                }
+            }
+            command(&dev, 0x67, 0)?;
+            command(&dev, 0x0e, brightness.min(100) / 2)?;
+            Ok(dev)
+        })();
+        match attempt {
+            Ok(dev) => return Ok(Some(dev)),
+            Err(e) => {
+                let Some(delay) = delays.next() else {
+                    return Err(e);
+                };
+                if !wait(Duration::from_millis(delay)) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+// One encoder owns the temporary file. It may publish a separate reader
+// before the final rename, but only a finished loop is ever a cache hit.
+struct Preparation {
+    cancel: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<io::Result<std::path::PathBuf>>>,
+}
+impl Preparation {
+    fn finish(&mut self) -> io::Result<std::path::PathBuf> {
+        self.worker
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| io::Error::other("Video preparation failed"))?
+    }
+}
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+struct Playback {
+    file: File,
+    len: u64,
+    building: Option<Preparation>,
+}
+impl Playback {
+    fn prepare(
+        scene: &Scene,
+        mut wait: impl FnMut(u32) -> io::Result<()>,
+    ) -> io::Result<Option<Self>> {
+        if !scene.layers.iter().any(Layer::animated) {
+            return Ok(None);
+        }
+        let scene = scene.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            media::prepare_stream(
+                &scene,
+                &home().join("rust-cache"),
+                &stop,
+                |percent| {
+                    let _ = tx.send(Err(percent));
+                },
+                |path| {
+                    if let Ok(file) = File::open(path) {
+                        let _ = tx.send(Ok(file));
+                    }
+                },
+            )?
+            .ok_or_else(|| io::Error::other("Empty video"))
+        });
+        let mut job = Preparation {
+            cancel,
+            worker: Some(worker),
+        };
+        loop {
+            match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(Ok(file)) => {
+                    return Ok(Some(Self {
+                        file,
+                        len: 0,
+                        building: Some(job),
+                    }));
+                }
+                Ok(Err(percent)) => wait(percent)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => wait(0)?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let file = File::open(job.finish()?)?;
+                    let len = file.metadata()?.len();
+                    if len == 0 {
+                        return Err(io::Error::other("Empty cached animation"));
+                    }
+                    return Ok(Some(Self {
+                        file,
+                        len,
+                        building: None,
+                    }));
+                }
+            }
+        }
+    }
+    fn read_block(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, bool)>> {
+        let mut pos = self.file.stream_position()?;
+        if self
+            .building
+            .as_ref()
+            .is_some_and(|job| job.worker.as_ref().unwrap().is_finished())
+        {
+            self.building.take().unwrap().finish()?;
+            self.len = self.file.metadata()?.len();
+        }
+        // Hold the very last block until the encoder confirms the real EOF.
+        // A temporary write boundary must never be sent as the loop boundary.
+        let count = if self.building.is_some() {
+            if self.file.metadata()?.len() <= pos + buf.len() as u64 {
+                return Ok(None);
+            }
+            buf.len()
+        } else {
+            if pos == self.len {
+                self.file.rewind()?;
+                pos = 0;
+            }
+            buf.len().min(self.len.saturating_sub(pos) as usize)
+        };
+        if count == 0 {
+            return Err(io::Error::other("Truncated video"));
+        }
+        self.file.read_exact(&mut buf[..count])?;
+        Ok(Some((
+            count,
+            self.building.is_none() && pos + count as u64 == self.len,
+        )))
+    }
+}
+struct Video {
+    playback: Playback,
+    buf: Vec<u8>,
+    tick: u32,
+    waiting: bool,
+    deadline: Instant,
+}
+impl Video {
+    fn open(dev: &Usb, playback: Playback) -> io::Result<Self> {
+        send(dev, 0x0f, 60, &[])?;
+        let block = send(dev, 0x11, 0, &[])
+            .ok()
+            .and_then(|v| Some(u32::from_be_bytes(v.get(8..12)?.try_into().ok()?)))
+            .filter(|n| *n > 4096 && *n < 2000000)
+            .unwrap_or(202752);
+        Ok(Self {
+            playback,
+            buf: vec![0; block as usize],
+            tick: (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                / 100) as u32,
+            waiting: false,
+            deadline: Instant::now(),
+        })
+    }
+    fn step(&mut self, dev: &Usb) -> io::Result<()> {
+        let response = if self.waiting {
+            send(dev, 0x7a, 0, &[])?
+        } else {
+            let Some((n, end)) = self.playback.read_block(&mut self.buf)? else {
+                self.deadline = Instant::now() + Duration::from_millis(25);
+                return Ok(());
+            };
+            let bytes = packet(0x79, 0, &self.buf[..n], end, self.tick)?;
+            dev.exchange_oled(&bytes, 0x79, 5000)
+                .map_err(|e| io::Error::new(e.kind(), format!("OLED video stopped (0x79). {e}")))?
+        };
+        self.waiting = response.get(8).copied().unwrap_or(0) > 3;
+        self.deadline = Instant::now() + Duration::from_millis(if self.waiting { 50 } else { 30 });
+        Ok(())
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum Action {
+    Scene(Scene, u8),
+    Brightness(u8),
+    Quit,
+}
+pub struct Screen {
+    pub tx: Sender<Action>,
+    pub cancel: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Screen {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.tx.send(Action::Quit);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+impl Screen {
+    pub fn new(snapshot: Arc<Mutex<Snapshot>>, note: Notice) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let join = Some(thread::spawn(move || {
+            let mut dev: Option<Usb> = None;
+            let mut queued = None;
+            let mut movie: Option<Video> = None;
+            let mut active = Arc::new(Scene::default());
+            let mut previous = vec![];
+            let mut next = Instant::now();
+            let (mut refresh_tx, mut refresh_rx) = mpsc::channel::<io::Result<Vec<u8>>>();
+            let mut pending = false;
+            loop {
+                let now = Instant::now();
+                let mut wake = movie.as_ref().map_or(Duration::from_secs(30), |m| {
+                    m.deadline.saturating_duration_since(now)
+                });
+                if active.layers.iter().any(Layer::live) {
+                    wake = wake.min(next.saturating_duration_since(now))
+                }
+                if pending {
+                    wake = wake.min(Duration::from_millis(50))
+                }
+                let action = match queued.take().map_or_else(|| rx.recv_timeout(wake), Ok) {
+                    Ok(Action::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(a) => Some(a),
+                    Err(_) => None,
+                };
+                let result = (|| -> io::Result<()> {
+                    match action {
+                        Some(Action::Scene(scene, mut brightness)) => {
+                            let cached = Playback::prepare(&scene, |percent| {
+                                if stop.load(Ordering::Acquire) {
+                                    return Err(io::Error::other("Stopped"));
+                                }
+                                match rx.try_recv() {
+                                    Ok(Action::Brightness(b @ 1..)) => brightness = b,
+                                    Ok(newer) => {
+                                        queued = Some(newer);
+                                        return Err(io::Error::other("Superseded"));
+                                    }
+                                    Err(TryRecvError::Disconnected) => {
+                                        return Err(io::Error::other("Stopped"));
+                                    }
+                                    _ => {}
+                                }
+                                if percent > 0 {
+                                    note(format!("@display-progress:Preparing video   {percent}%"));
+                                }
+                                if let (Some(usb), Some(current)) = (&dev, &mut movie)
+                                    && Instant::now() >= current.deadline
+                                {
+                                    current.step(usb)?;
+                                }
+                                Ok(())
+                            });
+                            if queued.is_some() || stop.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let cached = match cached {
+                                Ok(value) => value,
+                                Err(e) => {
+                                    note(e.to_string());
+                                    return Ok(());
+                                }
+                            };
+                            if let Some(old) = dev.take()
+                                && movie.take().is_some()
+                            {
+                                let _ = send(&old, 0x7b, 0, &[]);
+                            }
+                            active = Arc::new(Scene::default());
+                            previous.clear();
+                            pending = false;
+                            (refresh_tx, refresh_rx) = mpsc::channel();
+                            let v = snapshot.lock().unwrap().clone();
+                            let png = cached.is_some();
+                            let pixels = if !png || scene.layers.iter().any(Layer::live) {
+                                Some(media::encode(&scene, &v, png)?)
+                            } else {
+                                None
+                            };
+                            if stop.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let Some(connected) = start_display(
+                                brightness,
+                                open_display,
+                                |d, code, value| send(d, code, value, &[]).map(drop),
+                                |delay| {
+                                    note(
+                                        "@display-progress:OLED did not respond. Reconnecting…"
+                                            .into(),
+                                    );
+                                    match rx.recv_timeout(delay) {
+                                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                                            !stop.load(Ordering::Acquire)
+                                        }
+                                        Ok(action) => {
+                                            queued = Some(action);
+                                            false
+                                        }
+                                        Err(_) => false,
+                                    }
+                                },
+                            )?
+                            else {
+                                // A brightness change alone still needs the interrupted scene.
+                                if let Some(Action::Brightness(b @ 1..)) = queued {
+                                    queued = Some(Action::Scene(scene, b));
+                                }
+                                return Ok(());
+                            };
+                            let usb = dev.insert(connected);
+                            if let Some(playback) = cached {
+                                let mut video = Video::open(usb, playback)?;
+                                video.step(usb)?;
+                                movie = Some(video);
+                            }
+                            if let Some(bytes) = pixels {
+                                send(usb, if png { 0x66 } else { 0x65 }, 0, &bytes)?;
+                            }
+                            previous = labels(&scene, &v);
+                            active = Arc::new(scene);
+                            next = Instant::now() + Duration::from_secs(1);
+                            note("@display-ready".into());
+                        }
+                        Some(Action::Brightness(b)) => {
+                            let usb = match dev.as_ref() {
+                                Some(current) => current,
+                                None => dev.insert(open_display()?),
+                            };
+                            if b == 0 {
+                                if movie.take().is_some() {
+                                    let _ = send(usb, 0x7b, 0, &[]);
+                                }
+                                active = Arc::new(Scene::default());
+                                previous.clear();
+                                pending = false;
+                            }
+                            send(usb, 0x0e, b.min(100) / 2, &[])?;
+                            note("@display-ready".into());
+                        }
+                        _ => {}
+                    }
+                    let Some(usb) = &dev else { return Ok(()) };
+                    if let Some(m) = movie.as_mut()
+                        && Instant::now() >= m.deadline
+                    {
+                        m.step(usb)?;
+                    }
+                    if pending {
+                        match refresh_rx.try_recv() {
+                            Ok(buf) => {
+                                pending = false;
+                                send(usb, if movie.is_some() { 0x66 } else { 0x65 }, 0, &buf?)?;
+                            }
+                            Err(TryRecvError::Disconnected) => pending = false,
+                            _ => {}
+                        }
+                    }
+                    if Instant::now() >= next {
+                        next = Instant::now() + Duration::from_secs(1);
+                        let s = snapshot.lock().unwrap().clone();
+                        let update = labels(&active, &s);
+                        if !pending && update != previous {
+                            previous = update;
+                            pending = true;
+                            let scene = active.clone();
+                            let tx = refresh_tx.clone();
+                            let png = movie.is_some();
+                            thread::spawn(move || {
+                                let _ = tx.send(media::encode(&scene, &s, png));
+                            });
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    note(e.to_string());
+                    movie = None;
+                    dev = None;
+                    pending = false;
+                    active = Arc::new(Scene::default());
+                    previous.clear();
+                }
+            }
+            if let Some(dev) = dev
+                && movie.is_some()
+            {
+                let _ = send(&dev, 0x7b, 0, &[]);
+            }
+        }));
+        Self { tx, cancel, join }
+    }
+}
+fn labels(scene: &Scene, v: &Snapshot) -> Vec<String> {
+    scene
+        .layers
+        .iter()
+        .filter(|l| l.live())
+        .map(|l| l.label(v))
+        .collect()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn growing_movie_holds_last_block_until_encoder_finishes_and_wraps_exactly() {
+        use std::fs;
+        let path =
+            std::env::temp_dir().join(format!("silah-buffer-test-{}.part", std::process::id()));
+        let dest = path.with_extension("h264");
+        fs::write(&path, b"abcdefgh").unwrap();
+        let file = File::open(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let target = dest.clone();
+        let worker = thread::spawn(move || {
+            rx.recv().unwrap();
+            fs::rename(path, &target)?;
+            Ok(target)
+        });
+        let mut playback = Playback {
+            file,
+            len: 0,
+            building: Some(Preparation {
+                cancel: Arc::new(AtomicBool::new(false)),
+                worker: Some(worker),
+            }),
+        };
+        let mut buf = [0; 4];
+        assert_eq!(playback.read_block(&mut buf).unwrap(), Some((4, false)));
+        assert_eq!(&buf, b"abcd");
+        assert_eq!(playback.read_block(&mut buf).unwrap(), None);
+        tx.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while playback.read_block(&mut buf).unwrap() != Some((4, true)) {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(&buf, b"efgh");
+        assert_eq!(playback.read_block(&mut buf).unwrap(), Some((4, false)));
+        assert_eq!(&buf, b"abcd");
+        drop(playback);
+        fs::remove_file(dest).unwrap();
+    }
+    #[test]
+    fn clock_command_matches_original_dotnet_header() {
+        use sha2::{Digest, Sha256};
+        // SHA-256 of ProtocolPackets.OledSimpleCommand(0x34, 0) at the supplied timestamp.
+        let frame = packet_at(0x34, 0, &[], false, 0, 123456789).unwrap();
+        assert_eq!(
+            format!("{:X}", Sha256::digest(frame)),
+            "B6D1320380A630B4BED4F2299858534E4DF9CD23F90D6E669EF5E5CA9FE75F85"
+        );
+    }
+    #[test]
+    fn missing_stop_and_clock_acknowledgements_discard_their_handles() {
+        let mut opens = 0;
+        let mut calls = vec![];
+        let mut delays = vec![];
+        let dev = start_display(
+            100,
+            || {
+                opens += 1;
+                Ok(opens)
+            },
+            |&id, cmd, v| {
+                calls.push((id, cmd, v));
+                if id < 3 {
+                    Err(io::ErrorKind::TimedOut.into())
+                } else {
+                    Ok(())
+                }
+            },
+            |dt| {
+                delays.push(dt.as_millis());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(dev, Some(3));
+        assert_eq!(delays, [750]);
+        assert_eq!(
+            calls,
+            [
+                (1, 0x7b, 0),
+                (2, 0x34, 0),
+                (3, 0x7b, 0),
+                (3, 0x34, 0),
+                (3, 0x68, 0),
+                (3, 0x67, 0),
+                (3, 0x67, 0),
+                (3, 0x0e, 50)
+            ]
+        );
+    }
+    #[test]
+    fn persistent_clock_failure_is_bounded_and_never_starts_playback() {
+        let mut attempts = 0;
+        let error = start_display(
+            100,
+            || Ok(()),
+            |_, cmd, _| match cmd {
+                0x7b => Ok(()),
+                0x34 => {
+                    attempts += 1;
+                    Err(io::Error::other("clock error"))
+                }
+                _ => panic!("advanced without clock acknowledgement"),
+            },
+            |_| true,
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 3);
+        assert_eq!(error.to_string(), "clock error");
+    }
+    #[test]
+    fn newer_action_cancels_reconnect() {
+        let mut opens = 0;
+        let result = start_display::<()>(
+            80,
+            || {
+                opens += 1;
+                Err(io::ErrorKind::NotFound.into())
+            },
+            |_, _, _| panic!(),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(opens, 1);
+        assert!(result.is_none());
+    }
+    #[test]
+    fn device_frame() {
+        let b = packet(0x79, 0, &[3, 4, 5], true, 123).unwrap();
+        assert_eq!(b.len(), 515);
+        assert_eq!(&b[510..], &[161, 26, 3, 4, 5]);
+        assert_ne!(&b[..4], &[0x79, 0, 26, 109]);
+    }
+}

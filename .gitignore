@@ -1,0 +1,6 @@
+/target
+/dist
+/qa-output
+/third_party/FFmpeg/ffmpeg.exe
+/.agents/
+/AGENTS.md

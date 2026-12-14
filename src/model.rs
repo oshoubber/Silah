@@ -1,0 +1,493 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub const PUMP: &str = "usb:0416:8051:pump";
+pub const P28: &str = "usb:p28";
+pub const RING: &str = "usb:0416:8051:ring";
+pub const STRIMER: &str = "hid:0cf2:a200:lighting";
+pub const EFFECTS: [&str; 8] = [
+    "Rainbow",
+    "Static",
+    "Breathing",
+    "Color cycle",
+    "Meteor",
+    "Runway",
+    "Tide",
+    "Off",
+];
+pub const KINDS: [&str; 9] = [
+    "Text",
+    "CPU",
+    "GPU",
+    "Liquid",
+    "Rectangle",
+    "Ellipse",
+    "SVG",
+    "Media",
+    "Clock",
+];
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Settings {
+    pub profiles: Vec<Profile>,
+    pub active_profile_id: Option<String>,
+    pub disable_l_connect_on_startup: bool,
+    #[serde(flatten)]
+    pub state: State,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub state: State,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct State {
+    pub motherboard_headers: bool,
+    pub automatic_cooling: bool,
+    pub fan_assignments: BTreeMap<String, Fan>,
+    pub fan_aliases: BTreeMap<String, String>,
+    pub lighting_assignments: BTreeMap<String, Light>,
+    pub screen_brightness: u8,
+    pub display_enabled: bool,
+    pub display_composition: Scene,
+    pub curve: Vec<Point>,
+    pub poll_interval_ms: u64,
+    pub hysteresis_celsius: f32,
+    pub max_ramp_percent_per_tick: f32,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            motherboard_headers: false,
+            automatic_cooling: false,
+            fan_assignments: BTreeMap::new(),
+            fan_aliases: BTreeMap::new(),
+            lighting_assignments: BTreeMap::new(),
+            screen_brightness: 80,
+            display_enabled: true,
+            display_composition: Scene::default(),
+            curve: balanced(),
+            poll_interval_ms: 2000,
+            hysteresis_celsius: 0.5,
+            max_ramp_percent_per_tick: 8.,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Fan {
+    pub mode: u8,
+    pub source: u8,
+    pub static_duty: f32,
+}
+impl Default for Fan {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            source: 0,
+            static_duty: 45.,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Light {
+    pub effect: u8,
+    pub speed: u8,
+    pub brightness: u8,
+    pub direction: u8,
+    pub color: String,
+}
+impl Default for Light {
+    fn default() -> Self {
+        Self {
+            effect: 0,
+            speed: 3,
+            brightness: 80,
+            direction: 0,
+            color: "#41C8FA".into(),
+        }
+    }
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Scene {
+    pub layers: Vec<Layer>,
+    pub background_path: Option<String>,
+    pub crop_preset: u8,
+    pub image_zoom: f32,
+    pub image_offset_x: f32,
+    pub image_offset_y: f32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Layer {
+    pub kind: u8,
+    pub name: String,
+    pub text: String,
+    pub svg_path: Option<String>,
+    pub group_name: Option<String>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub font_size: f32,
+    pub font_family: String,
+    pub color: String,
+    pub text_shadow: bool,
+    pub media_path: Option<String>,
+    pub media_region: u8,
+    pub media_zoom: f64,
+    pub media_offset_x: f64,
+    pub media_offset_y: f64,
+    // Older profiles normalize offsets to the cropped margin. Free pan uses
+    // the source center so even an exact fit can move in either direction.
+    pub media_free_pan: bool,
+}
+impl Default for Layer {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            name: "Text".into(),
+            text: "Text".into(),
+            svg_path: None,
+            group_name: None,
+            x: 160.,
+            y: 160.,
+            width: 600.,
+            height: 180.,
+            font_size: 96.,
+            font_family: "Segoe UI".into(),
+            color: "#FFFFFFFF".into(),
+            text_shadow: false,
+            media_path: None,
+            media_region: 0,
+            media_zoom: 1.,
+            media_offset_x: 0.,
+            media_offset_y: 0.,
+            media_free_pan: false,
+        }
+    }
+}
+impl Layer {
+    pub fn region(&self) -> (u32, u32) {
+        match self.media_region {
+            1 => (0, 1504),
+            2 => (1504, 784),
+            _ => (0, 2288),
+        }
+    }
+    pub fn path(&self) -> Option<&str> {
+        self.media_path.as_deref().or(self.svg_path.as_deref())
+    }
+    pub fn animated(&self) -> bool {
+        self.kind == 7 && self.path().is_some_and(|p| is_video(Path::new(p)))
+    }
+    pub fn live(&self) -> bool {
+        matches!(self.kind, 1..=3 | 8)
+    }
+    pub fn label(&self, s: &Snapshot) -> String {
+        match self.kind {
+            1 => degrees(s.cpu),
+            2 => degrees(s.gpu),
+            3 => degrees(s.liquid),
+            8 => clock(),
+            _ => self.text.clone(),
+        }
+    }
+}
+pub fn is_video(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .as_str(),
+        "gif" | "mp4" | "mov" | "webm" | "avi" | "mkv" | "m4v"
+    )
+}
+pub fn clock() -> String {
+    let mut t = Default::default();
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    format!(
+        "{}:{:02} {}",
+        (t.wHour + 11) % 12 + 1,
+        t.wMinute,
+        if t.wHour >= 12 { "PM" } else { "AM" }
+    )
+}
+pub fn degrees(t: Option<f32>) -> String {
+    t.map_or("—".into(), |v| format!("{v:.0}°C"))
+}
+pub fn rgba(s: &str) -> [u8; 4] {
+    let s = s.trim_start_matches('#');
+    let [a, r, g, b] = u32::from_str_radix(s, 16).unwrap_or(u32::MAX).to_be_bytes();
+    [r, g, b, if s.len() == 8 { a } else { 255 }]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Point {
+    pub temperature: f32,
+    pub duty: f32,
+}
+pub fn balanced() -> Vec<Point> {
+    [(20, 28), (28, 32), (34, 44), (39, 62), (44, 82), (48, 100)]
+        .map(|(t, d)| Point {
+            temperature: t as f32,
+            duty: d as f32,
+        })
+        .to_vec()
+}
+pub fn evaluate(points: &[Point], t: f32) -> f32 {
+    if points.len() < 2 {
+        return 100.;
+    }
+    if t <= points[0].temperature {
+        return points[0].duty;
+    }
+    for p in points.windows(2) {
+        let (a, b) = (p[0], p[1]);
+        if t <= b.temperature {
+            let dt = b.temperature - a.temperature;
+            return if dt < 0.01 {
+                a.duty.max(b.duty)
+            } else {
+                a.duty + (t - a.temperature) * (b.duty - a.duty) / dt
+            };
+        }
+    }
+    points.last().unwrap().duty
+}
+#[derive(Default)]
+pub struct Ramp {
+    pub last: Option<f32>,
+    reference: Option<f32>,
+    miss: u8,
+}
+impl Ramp {
+    pub fn next(&mut self, f: Fan, s: &State, temp: Option<f32>) -> Option<f32> {
+        let value = match f.mode {
+            1 => f.static_duty,
+            2 => {
+                if let Some(t) = temp.filter(|v| v.is_finite()) {
+                    self.miss = 0;
+                    let r = *self.reference.get_or_insert(t);
+                    if (r - t).abs() >= s.hysteresis_celsius.clamp(0., 10.) {
+                        self.reference = Some(t)
+                    }
+                    let d = evaluate(&s.curve, self.reference.unwrap_or(t));
+                    let step = s.max_ramp_percent_per_tick.clamp(1., 30.);
+                    self.last
+                        .map_or(d, |last| d.clamp(last - step, last + step))
+                } else {
+                    self.miss = self.miss.saturating_add(1);
+                    if self.miss < 3 {
+                        return None;
+                    }
+                    self.reference = None;
+                    100.
+                }
+            }
+            _ => return None,
+        }
+        .clamp(20., 100.);
+        self.last
+            .is_none_or(|l| (l - value).abs() >= 0.5)
+            .then_some(value)
+    }
+}
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Output {
+    pub id: String,
+    pub name: String,
+    pub rpm: Option<u32>,
+}
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub sample: u64,
+    pub cpu: Option<f32>,
+    pub liquid: Option<f32>,
+    pub gpu: Option<f32>,
+    pub pump: Option<u32>,
+    pub fans: Vec<Output>,
+    pub lights: Vec<(String, String)>,
+    pub oled: bool,
+    pub telemetry: bool,
+    pub cpu_source: String,
+    pub blocked: bool,
+}
+impl Snapshot {
+    pub fn temp(&self, source: u8) -> Option<f32> {
+        match source {
+            0 => self.liquid,
+            1 => self.cpu,
+            2 => self.gpu,
+            _ => None,
+        }
+    }
+}
+pub fn home() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Silah")
+}
+// Older WPF files sometimes contain explicit nulls for non-null DTO fields.
+fn decode(bytes: &[u8]) -> Option<Settings> {
+    let bytes = bytes.strip_prefix(&[239, 187, 191]).unwrap_or(bytes);
+    if let Ok(s) = serde_json::from_slice(bytes) {
+        return Some(s);
+    }
+    fn prune(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Array(items) => {
+                items.retain(|v| !v.is_null());
+                items.iter_mut().for_each(prune);
+            }
+            serde_json::Value::Object(fields) => {
+                fields.retain(|_, v| !v.is_null());
+                fields.values_mut().for_each(prune);
+            }
+            _ => {}
+        }
+    }
+    let mut root = serde_json::from_slice(bytes).ok()?;
+    prune(&mut root);
+    serde_json::from_value(root).ok()
+}
+pub fn load(dir: &Path) -> (Settings, String) {
+    for (name, note) in [
+        ("rust.json", ""),
+        ("rust.bak", "Recovered Rust settings"),
+        ("settings.json", "Imported original settings"),
+        ("settings.json.bak", "Imported backup"),
+    ] {
+        let Ok(bytes) = fs::read(dir.join(name)) else {
+            continue;
+        };
+        if let Some(mut cfg) = decode(&bytes) {
+            for s in
+                std::iter::once(&mut cfg.state).chain(cfg.profiles.iter_mut().map(|p| &mut p.state))
+            {
+                let scene = &mut s.display_composition;
+                if scene.layers.iter().all(|l| l.kind != 7)
+                    && let Some(path) = scene.background_path.take().filter(|p| !p.is_empty())
+                {
+                    scene.layers.push(Layer {
+                        kind: 7,
+                        name: "Background".into(),
+                        media_path: Some(path),
+                        media_region: scene.crop_preset,
+                        media_zoom: scene.image_zoom as f64,
+                        media_offset_x: scene.image_offset_x as f64,
+                        media_offset_y: scene.image_offset_y as f64,
+                        ..Default::default()
+                    });
+                }
+                s.curve
+                    .sort_by(|a, b| a.temperature.total_cmp(&b.temperature));
+                if s.curve.len() < 2 {
+                    s.curve = balanced()
+                }
+                for l in &mut s.display_composition.layers {
+                    l.width = l.width.clamp(1., 4576.);
+                    l.height = l.height.clamp(1., 2160.);
+                    l.font_size = l.font_size.clamp(4., 600.);
+                    l.media_zoom = l.media_zoom.clamp(1., 20.);
+                }
+            }
+            return (cfg, note.into());
+        }
+    }
+    (
+        Settings::default(),
+        "No settings found · outputs unmanaged".into(),
+    )
+}
+pub fn save(dir: &Path, cfg: &Settings) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join("rust.tmp");
+    let dest = dir.join("rust.json");
+    fs::write(&tmp, serde_json::to_vec_pretty(cfg)?)?;
+    if fs::read(&dest)
+        .ok()
+        .is_some_and(|v| serde_json::from_slice::<Settings>(&v).is_ok())
+    {
+        fs::copy(&dest, dir.join("rust.bak"))?;
+    }
+    fs::rename(tmp, dest)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recovers_and_preserves_files() {
+        let dir = std::env::temp_dir().join(format!("silah-restore-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let original=br#"{"Profiles":null,"FanAliases":null,"DisplayComposition":{"BackgroundPath":"test.png","Layers":[null]}}"#;
+        fs::write(dir.join("settings.json"), original).unwrap();
+        let (mut s, msg) = load(&dir);
+        assert_eq!(msg, "Imported original settings");
+        assert_eq!(
+            s.state.display_composition.layers[0].path(),
+            Some("test.png")
+        );
+        save(&dir, &s).unwrap();
+        s.state.screen_brightness = 10;
+        save(&dir, &s).unwrap();
+        assert_eq!(load(&dir).0, s);
+        fs::write(dir.join("rust.json"), b"{").unwrap();
+        assert_eq!(load(&dir).0.state.screen_brightness, 80);
+        assert_eq!(fs::read(dir.join("settings.json")).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn preserves_wpf() {
+        let j = r##"{"AutomaticCooling":true,"FanAssignments":{"x":{"Mode":2,"Source":1,"StaticDuty":35}},"DisplayComposition":{"Layers":[{"Kind":7,"Name":"X","GroupName":null,"MediaRegion":2,"MediaZoom":3.425943}]},"Profiles":[{"Id":"old","Name":"old","State":{"ScreenBrightness":38}}]}"##;
+        let cfg: Settings = serde_json::from_str(j).unwrap();
+        assert_eq!(cfg.state.fan_assignments["x"].source, 1);
+        assert_eq!(cfg.profiles[0].state.screen_brightness, 38);
+        assert_eq!(
+            cfg.state.display_composition.layers[0].region(),
+            (1504, 784)
+        );
+        assert_eq!(
+            cfg,
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap()
+        );
+    }
+    #[test]
+    fn curve_and_failsafe() {
+        let s = State::default();
+        let mut r = Ramp::default();
+        let f = Fan {
+            mode: 2,
+            ..Default::default()
+        };
+        for (v, want) in [
+            (Some(20.), Some(28.)),
+            (Some(39.), Some(36.)),
+            (Some(39.), Some(44.)),
+            (None, None),
+            (None, None),
+            (None, Some(100.)),
+            (Some(39.), Some(92.)),
+        ] {
+            let d = r.next(f, &s, v);
+            assert_eq!(d, want);
+            if d.is_some() {
+                r.last = d
+            }
+        }
+    }
+}

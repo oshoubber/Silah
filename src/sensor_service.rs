@@ -1,0 +1,263 @@
+#![windows_subsystem = "windows"]
+//! Optional Silah CPU Sensor service. Only the Windows service manager can
+//! start this entry point. It has no command parser, UI, network or plugins.
+mod pawn;
+mod sensor_wire;
+use std::{
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicPtr, Ordering},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Security::{Authorization::*, SECURITY_ATTRIBUTES},
+        System::{Registry::*, Services::*, SystemInformation::GetTickCount64, Threading::*},
+    },
+    w,
+};
+
+const NAME: *const u16 = w!("SilahCpuSensor");
+static STOP: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+struct Handle(HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+struct Key(HKEY);
+impl Drop for Key {
+    fn drop(&mut self) {
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+// Interactive sessions may signal demand only. They cannot change the ACL,
+// read driver handles, select registers, supply commands or write a sample.
+fn demand_event(name: *const u16) -> Result<Handle, u32> {
+    unsafe {
+        let mut descriptor = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;;GA;;;SY)(A;;0x00000002;;;IU)"),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        SetLastError(0);
+        let raw = CreateEventW(&sa, 0, 0, name);
+        let err = GetLastError();
+        LocalFree(descriptor);
+        if raw.is_null() {
+            return Err(err);
+        }
+        let event = Handle(raw);
+        if err == ERROR_ALREADY_EXISTS {
+            return Err(err);
+        }
+        Ok(event)
+    }
+}
+
+fn output_key() -> Result<Key, u32> {
+    let mut key = null_mut();
+    // Use the machine registry's inherited administrator-write, user-read
+    // permissions. Reads use the matching native 64-bit registry view.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            sensor_wire::KEY,
+            0,
+            null(),
+            REG_OPTION_VOLATILE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            null(),
+            &mut key,
+            null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(status);
+    }
+    Ok(Key(key))
+}
+
+fn encode(value: Option<f32>, now: u64) -> u64 {
+    let centi = value
+        .and_then(pawn::valid)
+        .map_or(0, |v| (v * 100.).round() as u16);
+    (now << 16) | u64::from(centi)
+}
+fn publish(key: &Key, value: Option<f32>) -> Result<(), u32> {
+    let now = unsafe { GetTickCount64() };
+    let word = encode(value, now);
+    debug_assert_eq!(sensor_wire::decode(word, now).is_some(), value.is_some());
+    let data = word.to_le_bytes();
+    let status = unsafe {
+        RegSetValueExW(
+            key.0,
+            sensor_wire::VALUE,
+            0,
+            REG_QWORD,
+            data.as_ptr(),
+            data.len() as u32,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(status)
+    }
+}
+
+unsafe extern "system" fn control(code: u32) {
+    if matches!(code, SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN) {
+        let stop = STOP.load(Ordering::Acquire);
+        if !stop.is_null() {
+            unsafe {
+                SetEvent(stop);
+            }
+        }
+    }
+}
+fn status(handle: SERVICE_STATUS_HANDLE, state: u32, error: u32) {
+    let s = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
+        dwWin32ExitCode: error,
+        dwWaitHint: if state == SERVICE_START_PENDING {
+            3000
+        } else {
+            0
+        },
+        ..Default::default()
+    };
+    unsafe {
+        SetServiceStatus(handle, &s);
+    }
+}
+
+fn run(handle: SERVICE_STATUS_HANDLE, stop: HANDLE) -> Result<(), u32> {
+    let key = output_key()?;
+    publish(&key, None)?;
+    let event = demand_event(sensor_wire::WAKE)?;
+    status(handle, SERVICE_RUNNING, 0);
+    let result = monitor(stop, event.0, |v| publish(&key, v));
+    let _ = publish(&key, None);
+    result
+}
+fn monitor(
+    stop: HANDLE,
+    event: HANDLE,
+    write: impl Fn(Option<f32>) -> Result<(), u32>,
+) -> Result<(), u32> {
+    let signals = [stop, event];
+    loop {
+        // No polling or open driver handle while Silah is closed.
+        match unsafe { WaitForMultipleObjects(2, signals.as_ptr(), 0, INFINITE) } {
+            WAIT_OBJECT_0 => return Ok(()),
+            1 => {}
+            _ => return Err(unsafe { GetLastError() }),
+        }
+        let mut cpu = None;
+        let mut next_open = 0;
+        let mut misses = 0;
+        let mut last_demand = unsafe { GetTickCount64() };
+        loop {
+            let now = unsafe { GetTickCount64() };
+            if unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0 {
+                last_demand = now;
+            }
+            if now.saturating_sub(last_demand) > 12500 {
+                write(None)?;
+                break;
+            }
+            if cpu.is_none() && now >= next_open {
+                cpu = pawn::Cpu::open();
+                next_open = now + 10000;
+            }
+            let reading = cpu.as_ref().and_then(pawn::Cpu::read);
+            if reading.is_some() {
+                misses = 0;
+            } else {
+                misses += 1;
+                if misses >= 3 {
+                    cpu = None;
+                    misses = 0;
+                }
+            }
+            write(reading)?;
+            match unsafe { WaitForSingleObject(stop, 600) } {
+                WAIT_OBJECT_0 => return Ok(()),
+                WAIT_TIMEOUT => {}
+                _ => return Err(unsafe { GetLastError() }),
+            }
+        }
+    }
+}
+unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
+    let handle = unsafe { RegisterServiceCtrlHandlerW(NAME, Some(control)) };
+    if handle.is_null() {
+        return;
+    }
+    status(handle, SERVICE_START_PENDING, 0);
+    let stop = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if stop.is_null() {
+        status(handle, SERVICE_STOPPED, unsafe { GetLastError() });
+        return;
+    }
+    // Process-lifetime event. A concurrent shutdown callback may still be
+    // finishing when the service reports STOPPED.
+    STOP.store(stop, Ordering::Release);
+    let result = run(handle, stop);
+    STOP.store(null_mut(), Ordering::Release);
+    status(handle, SERVICE_STOPPED, result.err().unwrap_or(0));
+}
+fn main() {
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: NAME.cast_mut(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW::default(),
+    ];
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        std::process::exit(1);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn demand_uses_a_signal_only_and_idle_stop_does_not_contact_a_driver() {
+        let event = demand_event(null()).unwrap();
+        let stop = Handle(unsafe { CreateEventW(null(), 1, 1, null()) });
+        assert!(!stop.0.is_null());
+        monitor(stop.0, event.0, |_| panic!("Unexpected sample")).unwrap();
+    }
+    #[test]
+    fn service_wire_round_trip() {
+        let now = 49_000_000_000u64;
+        for t in [33., 72.25, 100.] {
+            assert_eq!(sensor_wire::decode(encode(Some(t), now), now + 20), Some(t));
+        }
+        for t in [None, Some(f32::NAN), Some(300.)] {
+            assert_eq!(sensor_wire::decode(encode(t, now), now), None);
+        }
+    }
+}
