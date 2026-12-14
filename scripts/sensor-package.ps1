@@ -2,11 +2,11 @@
 # Build an offline Windows Installer package with the standard service tables.
 # This script authors files only. It never installs or starts services.
 param(
-    [string]$Destination = (Join-Path $PSScriptRoot 'target/portable'),
-    [string]$Service = (Join-Path $PSScriptRoot 'target/release/SilahCpuSensor.exe')
+    [string]$Destination = (Join-Path $PSScriptRoot '../target/portable'),
+    [string]$Service = (Join-Path $PSScriptRoot '../target/release/SilahCpuSensor.exe')
 )
 $ErrorActionPreference = 'Stop'
-$driver = (Resolve-Path (Join-Path $PSScriptRoot 'third_party/PawnIO/PawnIO_setup.exe')).Path
+$driver = (Resolve-Path (Join-Path $PSScriptRoot '../third_party/PawnIO/PawnIO_setup.exe')).Path
 $known = '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032'
 if ((Get-FileHash $driver).Hash -ne $known -or (Get-AuthenticodeSignature $driver).Status -ne 'Valid') {
     throw 'Bundled PawnIO driver failed verification.'

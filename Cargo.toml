@@ -27,7 +27,7 @@ image = {version="0.25.10",default-features=false,features=["png","jpeg","gif","
 resvg = {version="=0.46.0",default-features=false}
 
 [patch.crates-io]
-accesskit_winit = { path = "vendor/accesskit_winit" }
+accesskit_winit = { path = "third_party/accesskit_winit" }
 
 [profile.release]
 opt-level = "s"

@@ -2,7 +2,7 @@
 param()
 $ErrorActionPreference = 'Stop'
 $prior = $env:SILAH_SENSOR_MSI
-Push-Location $PSScriptRoot
+Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
     $env:SILAH_SENSOR_MSI = $null
     & "$PSScriptRoot/notices.ps1"

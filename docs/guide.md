@@ -1,0 +1,81 @@
+# Using Silah
+
+[Download for Windows x64](https://github.com/oshoubber/Silah/releases/latest) · [Cooling](#cooling) · [CPU temperature](#cpu-temperature) · [Display studio](#display-studio) · [Profiles](#profiles)
+
+## First run
+
+1. Exit any previous copy of Silah from the tray. If another copy owns the hardware, the new window opens in read-only mode.
+2. Put `Silah.exe` in a permanent folder and open it as a normal user. The app and optional CPU sensor installer are unsigned. You can compare `Get-FileHash .\Silah.exe` in PowerShell with the checksums on the release page.
+3. Review each output in **Cooling**, its temperature source and the settings in **Lighting** and **Display**. Press **F5** to rescan devices.
+4. Choose **Take control** to save the settings and enable the selected outputs. Silah restores them on subsequent launches.
+
+> [!WARNING]
+> Hardware support is experimental. Verify the RPM and sensor readings on your own system. Keep thermal protection enabled in firmware.
+
+To explore the interface with simulated readings, run `Silah.exe --demo`.
+
+## Supported hardware
+
+| Device | Controls |
+| --- | --- |
+| Lian Li HydroShift II OLED Curved | Pump speed, coolant temperature, ring lighting, OLED content, brightness and screen position |
+| P28 receiver | Fan speed |
+| UNI FAN SL-Infinity controller | Fan speed and lighting by port |
+| Strimer Plus | Lighting |
+| X870E AORUS MASTER | Optional motherboard fan control on supported headers |
+
+## Cooling
+
+Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. The curve is shared. Select the temperature source for each output separately. Drag curve points or right-click to enter a value or remove a point.
+
+- **Identify** runs an eligible fan output at full speed for five seconds. This excludes the pump.
+- **Rename** edits the name in the device header. Press Enter or click **Done** to finish, or Escape to cancel.
+- **Ports with no RPM** includes stopped fans and unoccupied ports. Silah keeps assignments for disconnected devices.
+- **Settings → Sensors and fans → Advanced cooling** controls the update interval, temperature threshold and speed change limit. After three consecutive missing readings, Silah requests full speed for the affected managed curve.
+
+### Motherboard headers
+
+Enable **Motherboard fan control** under **Advanced cooling** only for fans wired directly to the board. This switch defaults to off. Saved header names appear when enabled. USB fan control and CPU temperature curves work independently.
+
+This feature requires administrator access, PawnIO, an enabled header with a tachometer reading and a primary IT8689E or IT8696E chip on the X870E AORUS MASTER. Silah saves the previous mode and duty and attempts to restore them when it releases control or exits normally. Secondary controllers are unsupported.
+
+## CPU temperature
+
+If you already see a CPU temperature, skip setup. Otherwise choose **Open sensor settings → Enable CPU temperature** and review the Windows approval prompt. The offline installer adds the **Silah CPU Sensor** service and the signed PawnIO driver if needed. You can cancel setup and continue without CPU readings.
+
+Check the temperature before selecting a CPU curve and again after restarting Windows. A blank reading can indicate an unsupported processor or missing driver. Removing **Silah CPU Sensor** in Windows Settings leaves the shared driver installed.
+
+## Display studio
+
+- Drop media onto the canvas or choose **Add layer**. Drag layers to move them or use the lower-right handle to resize them. Drag rows in **Layers** to change the stacking order.
+- Ctrl-click to select multiple layers. Click a grouped item once for the group, then again for the individual member. Select the group heading to move everything together.
+- Choose **Both** for one continuous crop across Front and Curve. If choosing one side would leave the other empty, Silah keeps **Both** selected. Use **Use Front only** or **Use Curve only** in the Inspector to leave the other side empty intentionally.
+- Scroll over selected media to zoom from 1× to 20× around the pointer. Drag to pan even at 1×. **Center** preserves zoom and **Reset** restores the original framing. The first decoded frame stays visible during edits.
+- With no selected media under the pointer, scrolling targets the top layer. It changes text size or resizes a shape around its center. One continuous scroll gesture takes one **Undo**.
+- Choose **Send to display** to save changes and send the layout. Hold the screen position buttons to move the panel. Text rendering may differ slightly from the preview.
+
+### Video and troubleshooting
+
+H.264 MP4 with even dimensions is the recommended format. Silah uses Windows Media Foundation for video and decodes GIFs in Rust. Other video formats depend on installed codecs. Windows N needs the Media Feature Pack to prepare new video.
+
+Silah prepares a 60 fps loop and can start playback while encoding continues. Layouts with live overlays support clips up to 60 seconds. Other layouts use up to 30 seconds. Temperature and clock readings update independently of the video.
+
+If the OLED stays on its built-in clock, Silah retries the connection up to twice using the prepared media. Hover over a shortened status message to see the failed step and USB error.
+
+## Profiles
+
+Selecting a profile immediately applies its saved settings. **Save** or **Ctrl+S** updates the selected profile. With no profile selected, Save updates the current settings. To create a separate preset, choose **New profile**, enter a name and save.
+
+Switching profiles keeps unfinished edits for the session. Returning to a profile applies its saved settings and reopens its draft in the editor. **Revert** discards the current edits. Exiting Silah completely discards all unsaved drafts.
+
+## Tray and startup
+
+Closing the editor after taking control leaves Silah running in the tray. Click the tray icon to reopen it or right-click for **Exit Silah**. If Windows cannot add the icon, the editor stays on the taskbar.
+
+**Start Silah with Windows** launches this copy in the tray when you sign in. If you used the legacy app, remove its separate **Silah Fan Control** task in Task Scheduler before enabling startup.
+
+## Files and migration
+
+Silah saves settings in `%LOCALAPPDATA%\Silah\rust.json` and keeps a backup in `rust.bak`. It can import the previous app’s `settings.json` or `settings.json.bak` without changing them.
+
+Keep original media files in place. Profiles store their paths. Silah reuses compatible caches from older versions. You can clear `%LOCALAPPDATA%\Silah\rust-cache` while the app is closed. Moving the executable alone leaves settings, media and the optional sensor on the original PC.

@@ -2,8 +2,9 @@
 # Inspect the actual release payloads without invoking Windows Installer actions.
 param([string]$Release)
 $ErrorActionPreference = 'Stop'
-$service = Get-Item -LiteralPath (Join-Path $PSScriptRoot 'target/release/SilahCpuSensor.exe')
-if (!$Release) { $Release = Join-Path $PSScriptRoot "target/portable" }
+$project = Split-Path -Parent $PSScriptRoot
+$service = Get-Item -LiteralPath (Join-Path $project 'target/release/SilahCpuSensor.exe')
+if (!$Release) { $Release = Join-Path $project 'target/portable' }
 if (!('SilahInstallerCheck' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;

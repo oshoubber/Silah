@@ -128,7 +128,7 @@ impl App {
                         ui.label(include_str!("../../assets/dm-sans-LICENSE.txt"));
                     });
                     const NOTICES: &str = concat!(
-                        include_str!("../../THIRD_PARTY.md"),
+                        include_str!("../../third_party/README.md"),
                         "\n",
                         include_str!("../../third_party/licenses/LGPL-2.1.txt"),
                         "\n",

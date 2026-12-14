@@ -2,9 +2,10 @@
 
 $ErrorActionPreference = 'Stop'
 $target = 'x86_64-pc-windows-msvc'
-$manifest = Join-Path $PSScriptRoot 'Cargo.toml'
-$lockfile = Join-Path $PSScriptRoot 'Cargo.lock'
-$assets = Join-Path $PSScriptRoot 'assets'
+$project = Split-Path -Parent $PSScriptRoot
+$manifest = Join-Path $project 'Cargo.toml'
+$lockfile = Join-Path $project 'Cargo.lock'
+$assets = Join-Path $project 'assets'
 $lockHash = (Get-FileHash -LiteralPath $lockfile -Algorithm SHA256).Hash
 
 function Get-CargoPackages([string] $edges) {

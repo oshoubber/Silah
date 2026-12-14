@@ -10,4 +10,4 @@ The local manifest selects Windows and raw-window-handle 0.6. The adapter's `src
 
 1. Try removing the patch from [Cargo.toml](../../Cargo.toml). Resolve the upstream adapter and run `cargo audit --deny unmaintained` on the full lockfile. If the upstream graph is clean, remove this directory and refresh the notices.
 2. If the patch is still needed, check the new upstream release and source archive digest. Review the two files against upstream, keep the Windows branch, and update the manifest, license and provenance.
-3. Follow the [build and test guide](../../README.md). Run the demo to exercise Windows UI Automation, including opening and closing dialogs with named controls.
+3. Follow the [build and test guide](../../docs/development.md). Run the demo to exercise Windows UI Automation, including opening and closing dialogs with named controls.

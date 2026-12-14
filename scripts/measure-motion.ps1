@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 # Measure the editor loop in an isolated, simulated window. This counts UI
 # frames, not frames delivered by the compositor to a physical display.
-param([string]$Executable = (Join-Path $PSScriptRoot 'target/release/Silah.exe'))
+param([string]$Executable = (Join-Path $PSScriptRoot '../target/release/Silah.exe'))
 $ErrorActionPreference = 'Stop'
 $log = Join-Path $env:TEMP ('Silah timing ' + [guid]::NewGuid().ToString('N') + '.log')
 $previous = $env:SILAH_CAPTURE

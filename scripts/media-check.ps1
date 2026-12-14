@@ -3,7 +3,7 @@
 # decode the stream produced by the isolated, packaged Windows application.
 param([Parameter(Mandatory)][string]$Executable, [Parameter(Mandatory)][string]$Work, [Parameter(Mandatory)][hashtable]$Environment)
 $ErrorActionPreference = 'Stop'
-$ff = (Get-Item "$PSScriptRoot/third_party/FFmpeg/ffmpeg.exe").FullName
+$ff = (Get-Item "$PSScriptRoot/../third_party/FFmpeg/ffmpeg.exe").FullName
 if ((Get-FileHash $ff).Hash -ne '59007E8C6BD78034DCD7F8D75459E241F75B3D6240CBE26004CFDBA9C8C5B262') {throw 'Unexpected test decoder'}
 $video = Join-Path $Work 'Test front clip.mp4'
 $gif = Join-Path $Work 'Test side animation.gif'

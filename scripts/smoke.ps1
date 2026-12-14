@@ -47,8 +47,9 @@ function Test-SilahFooter([string]$Path, [int]$LogicalWidth) {
 $run = Join-Path $env:TEMP ("Silah portable test " + [guid]::NewGuid().ToString('N'))
 $bundle = Join-Path $run 'package'
 $single = Join-Path $run 'executable alone'
-$zip = Join-Path $PSScriptRoot "target/portable/Silah-win-x64.zip"
-$internal = Join-Path $PSScriptRoot "target/portable"
+$project = Split-Path -Parent $PSScriptRoot
+$internal = Join-Path $project 'target/portable'
+$zip = Join-Path $internal 'Silah-win-x64.zip'
 & "$PSScriptRoot/sensor-check.ps1" -Release $internal
 $expectedMsi = (Get-FileHash -LiteralPath (Join-Path $internal 'SilahCpuSensorSetup.msi')).Hash
 $previous = $env:SILAH_CAPTURE
@@ -59,7 +60,7 @@ try {
     $empty = (New-Item -Path (Join-Path $run 'Empty temporary folder') -ItemType Directory).FullName
     $environment = @{LOCALAPPDATA=$profileDir;TEMP=$empty;TMP=$empty;PATH="$env:SystemRoot\System32"}
     [void](New-Item -Path $single -ItemType Directory)
-    $source = Join-Path $PSScriptRoot "dist/Silah.exe"
+    $source = Join-Path $project 'dist/Silah.exe'
     Copy-Item -LiteralPath $source -Destination $single
     foreach ($folder in $bundle,$single) {
         $exe = Join-Path $folder Silah.exe

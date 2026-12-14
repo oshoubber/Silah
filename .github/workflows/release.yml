@@ -60,7 +60,7 @@ jobs:
 
       - name: Package and verify Windows x64
         if: steps.version.outputs.tag
-        run: ./package.ps1
+        run: ./scripts/package.ps1
 
       - name: Publish the EXE, ZIP and checksums
         if: steps.version.outputs.tag
