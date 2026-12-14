@@ -3,7 +3,25 @@ use crate::hardware;
 
 pub(super) fn active(f: &Output) -> bool {
     // A connected hub reports all four physical headers, including empty sockets.
-    f.id == PUMP || f.rpm.is_some_and(|v| v > 0)
+    matches!(f.id.as_str(), PUMP | P28) || f.rpm.is_some_and(|v| v > 0)
+}
+fn p28_notice(s: &State, data: &Snapshot) -> Option<&'static str> {
+    if data.blocked || data.fans.iter().any(|f| f.id == P28) {
+        return None;
+    }
+    if data.p28_usb_present {
+        return Some("P28 receiver not responding");
+    }
+    // A saved header name is a hint for troubleshooting, never a mapping
+    // between a USB output and a motherboard speed setting.
+    let missing_header = data.telemetry
+        && s.fan_aliases.iter().any(|(id, name)| {
+            id.starts_with("/lpc/")
+                && name.to_ascii_lowercase().contains("p28")
+                && !data.fans.iter().any(|f| f.id == *id)
+        });
+    (missing_header || s.fan_assignments.contains_key(P28))
+        .then_some("P28 USB receiver not detected")
 }
 fn visible(s: &Snapshot, lighting: bool, all: bool) -> Vec<Output> {
     if lighting {
@@ -84,9 +102,14 @@ impl App {
                     && !name.trim().is_empty()
                     && !self.data.fans.iter().any(|o| o.id == *k)
             });
+        let p28 = if lighting {
+            None
+        } else {
+            p28_notice(s, &self.data)
+        };
         let mut settings = false;
         let space = list.available_rect_before_wrap();
-        let bottom = if board {
+        let bottom = if board || p28.is_some() {
             space.bottom() - 74.
         } else {
             space.bottom()
@@ -198,7 +221,13 @@ impl App {
                     }
                 }
             });
-        if board {
+        if let Some(message) = p28 {
+            let mut note = split(&mut list, space.with_min_y(bottom + 5.), "p28");
+            note.spacing_mut().item_spacing.y = 4.;
+            note.separator();
+            note.label(message);
+            sub(&mut note, "Check receiver USB, then press F5.");
+        } else if board {
             let mut note = split(&mut list, space.with_min_y(bottom + 5.), "board");
             note.spacing_mut().item_spacing.y = 4.;
             note.separator();
@@ -431,8 +460,7 @@ impl App {
             && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false))
             && ui.is_rect_visible(left)
         {
-            // A playing preview has its own reason to draw even after Lagoon settles.
-            ui.ctx().request_repaint();
+            // Share the foreground repaint requested by the background.
             let dt = ui.input(|i| i.unstable_dt.min(0.075));
             let t = ui.data(|d| d.get_temp::<f32>(time_id)).unwrap_or_default() + dt;
             ui.data_mut(|d| d.insert_temp(time_id, t));
@@ -716,6 +744,27 @@ fn insert_point(points: &mut Vec<Point>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receiver_status_never_creates_a_fan_from_a_saved_name() {
+        let mut cfg = State::default();
+        let mut s = Snapshot {
+            telemetry: true,
+            ..Default::default()
+        };
+        assert_eq!(p28_notice(&cfg, &s), None);
+        cfg.fan_aliases.insert("/lpc/header".into(), "P28 1".into());
+        assert_eq!(p28_notice(&cfg, &s), Some("P28 USB receiver not detected"));
+        s.p28_usb_present = true;
+        assert_eq!(p28_notice(&cfg, &s), Some("P28 receiver not responding"));
+        assert!(visible(&s, false, true).is_empty());
+        s.fans.push(Output {
+            id: P28.into(),
+            rpm: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(p28_notice(&cfg, &s), None);
+        assert_eq!(visible(&s, false, false).len(), 1);
+    }
     #[test]
     fn empty_headers_stay_reachable_without_listing_missing_devices() {
         let mut s = Snapshot::default();

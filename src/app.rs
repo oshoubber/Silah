@@ -89,7 +89,7 @@ fn demo_data(cfg: &mut Settings) -> Snapshot {
         ("1", "SL-Infinity  ·  Port 1", 920),
         ("2", "SL-Infinity  ·  Port 2", 884),
         ("3", "SL-Infinity  ·  Port 3", 910),
-        (P28, "P28 fan output", 1150),
+        (P28, "P28 fan group", 1150),
     ] {
         s.fans.push(Output {
             id: id.into(),
@@ -910,10 +910,16 @@ fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
     if let Some(t) = temp {
         p.vline(x(t), b.y_range(), (1., MINT));
     }
-    let mut prev = None;
+    // Keep every segment and fill behind both handles, including the join.
+    let position = |p: &Point| pos2(x(p.temperature), y(p.duty));
+    for pair in points.windows(2) {
+        let [a, z] = [position(&pair[0]), position(&pair[1])];
+        dashboard::fill_under(&p, a, z, b.bottom(), BLUE);
+        p.line_segment([a, z], (2.5, BLUE));
+    }
     let mut del = None;
     for i in 0..points.len() {
-        let dot = pos2(x(points[i].temperature), y(points[i].duty));
+        let dot = position(&points[i]);
         let a = ui
             .interact(
                 Rect::from_center_size(dot, vec2(21., 21.)),
@@ -921,18 +927,14 @@ fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::Grab);
-        if let Some(q) = prev {
-            dashboard::fill_under(&p, q, dot, b.bottom(), BLUE);
-            p.line_segment([q, dot], (2.5, BLUE));
-        }
         let hot = motion(
             ui,
             a.id.with("hot"),
             a.hovered() || a.dragged() || a.has_focus(),
         );
-        p.circle_filled(dot, 5. + hot * 2., BLUE);
-        p.circle_filled(dot, 2., BG);
-        prev = Some(dot);
+        let radius = 5. + hot * 1.5;
+        p.circle_filled(dot, radius + 1.5, BG);
+        p.circle_filled(dot, radius, BLUE.lerp_to_gamma(TEXT, hot * 0.65));
         if a.dragged()
             && let Some(pos) = a.interact_pointer_pos()
         {
@@ -979,6 +981,42 @@ fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+    #[test]
+    fn curve_handles_cover_all_segments_at_both_edges_and_joins() {
+        for dpi in [1., 1.5, 2.] {
+            let ctx = Context::default();
+            theme(&ctx);
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(330., 220.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpi);
+            let mut points = [(20., 20.), (35., 60.), (50., 100.)]
+                .map(|(temperature, duty)| Point { temperature, duty })
+                .to_vec();
+            let mut out = ctx.run_ui(input, |ui| {
+                CentralPanel::no_frame().show(ui, |ui| curve(ui, &mut points, None));
+            });
+            out.textures_delta.clear();
+            let mut dots = 0;
+            for s in out.shapes {
+                match s.shape {
+                    Shape::LineSegment { .. } | Shape::Mesh(_) => assert_eq!(dots, 0),
+                    Shape::Circle(c) => {
+                        assert!(s.clip_rect.contains_rect(c.visual_bounding_rect()));
+                        assert_eq!(c.fill, if dots % 2 == 0 { BG } else { BLUE });
+                        dots += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(dots, points.len() * 2);
+        }
+    }
     struct Preview {
         app: App,
         ctx: Context,

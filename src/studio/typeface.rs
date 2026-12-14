@@ -1,0 +1,375 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Picker {
+    families: Vec<String>,
+    query: String,
+    cursor: usize,
+}
+
+impl Picker {
+    pub(super) fn show(&mut self, ui: &mut Ui, index: usize, family: &mut String) {
+        let id = ui.scope_id().with(("typeface", index));
+        let r = row(ui, 30.);
+        let anchor = hit(ui, r, id, &format!("Typeface, {family}"), false);
+        if anchor.clicked() {
+            Popup::toggle_id(ui.ctx(), id);
+        }
+        let open = Popup::is_id_open(ui.ctx(), id);
+        highlight(ui, &anchor, open, 8);
+        let p = ui.painter();
+        let clip = r.with_max_x(r.right() - 29.).intersect(ui.clip_rect());
+        let name = if family.is_empty() {
+            "Choose font"
+        } else {
+            family.as_str()
+        };
+        text(
+            &p.with_clip_rect(clip),
+            r.left_center() + vec2(10., 0.),
+            name,
+            14.,
+            TEXT,
+        );
+        let at = r.right_center() - vec2(15., 0.);
+        let d = 2. - 4. * motion(ui, id.with("expand"), open);
+        p.add(Shape::line(
+            vec![at + vec2(-4., -d), at + vec2(0., d), at + vec2(4., -d)],
+            (1.5, DIM.lerp_to_gamma(BLUE, hover(ui, &anchor))),
+        ));
+        if !open {
+            return;
+        }
+        let opening = anchor.clicked();
+        if opening {
+            // Refresh on each opening, so newly installed fonts appear without
+            // restarting. Only names are enumerated, never the font files.
+            self.families = platform::font_families();
+            self.query.clear();
+            self.cursor = self
+                .families
+                .iter()
+                .position(|f| f.eq_ignore_ascii_case(family))
+                .unwrap_or(0);
+        }
+        let screen = ui.ctx().content_rect();
+        let below = screen.bottom() - r.bottom();
+        let above = r.top() - screen.top();
+        let up = below < 315. && above > below;
+        let height = (above.max(below) - 85.).clamp(92., 222.);
+        let width = r.width().max(274.);
+        let mut choice = None;
+        Popup::from_response(&anchor)
+            .id(id)
+            .open_memory(None)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .align(if up {
+                RectAlign::TOP_END
+            } else {
+                RectAlign::BOTTOM_END
+            })
+            .gap(5.)
+            .width(width)
+            .frame(menu_frame())
+            .show(|ui| {
+                ui.set_width(width - 18.);
+                let search = id.with("search");
+                let focused = ui.memory(|m| m.has_focus(search));
+                let key = |k| focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+                let (down, up, enter) = (key(Key::ArrowDown), key(Key::ArrowUp), key(Key::Enter));
+                let input = ui.add(
+                    TextEdit::singleline(&mut self.query)
+                        .id(search)
+                        .hint_text("Search installed fonts")
+                        .desired_width(f32::INFINITY),
+                );
+                if opening {
+                    input.request_focus();
+                }
+                let query = self.query.trim().to_lowercase();
+                let matches: Vec<_> = self
+                    .families
+                    .iter()
+                    .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+                    .collect();
+                if input.changed() {
+                    self.cursor = 0;
+                }
+                if matches.is_empty() {
+                    ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+                        sub(
+                            ui,
+                            if self.families.is_empty() {
+                                "Windows returned no fonts."
+                            } else {
+                                "No matching fonts"
+                            },
+                        );
+                    });
+                    return;
+                }
+                if down {
+                    self.cursor += 1;
+                }
+                if up {
+                    self.cursor = self.cursor.saturating_sub(1);
+                }
+                self.cursor = self.cursor.min(matches.len() - 1);
+                if enter {
+                    choice = Some(matches[self.cursor].clone());
+                }
+                ui.spacing_mut().item_spacing.y = 2.;
+                let mut list = ScrollArea::vertical()
+                    .id_salt(id)
+                    .max_height(height)
+                    .auto_shrink([false, false]);
+                if opening || input.changed() || down || up {
+                    list = list.vertical_scroll_offset(
+                        (self.cursor as f32 * 32. - (height - 30.) / 2.).max(0.),
+                    );
+                }
+                list.show_rows(ui, 30., matches.len(), |ui, range| {
+                    for i in range {
+                        let name = matches[i];
+                        let selected = name.eq_ignore_ascii_case(family);
+                        let r = row(ui, 30.).shrink2(vec2(3., 0.));
+                        let resp = hit(ui, r, name, name, selected);
+                        highlight(ui, &resp, focused && i == self.cursor || selected, 7);
+                        let tint = if selected { BLUE } else { TEXT };
+                        let clip = r.with_max_x(r.right() - 29.).intersect(ui.clip_rect());
+                        text(
+                            &ui.painter().with_clip_rect(clip),
+                            r.left_center() + vec2(8., 0.),
+                            name,
+                            14.,
+                            tint,
+                        );
+                        if selected {
+                            let pt = r.right_center() - vec2(18., 0.);
+                            ui.painter().add(Shape::line(
+                                vec![pt + vec2(-5., 0.), pt + vec2(-2., 3.), pt + vec2(5., -4.)],
+                                (1.6, BLUE),
+                            ));
+                        }
+                        if resp.on_hover_text(name).clicked() {
+                            choice = Some(name.clone());
+                        }
+                    }
+                });
+            });
+        if let Some(name) = choice {
+            *family = name;
+            Popup::close_id(ui.ctx(), id);
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+// Share the OLED's Windows glyph rasterizer. Retain only the most recent
+// glyph run per layer so dragging, recoloring and animation need no GDI work.
+#[derive(Default)]
+pub(super) struct Preview {
+    family: String,
+    size: i32,
+    text: String,
+    image: Option<(TextureHandle, Vec2)>,
+}
+
+impl Preview {
+    pub(super) fn paint(
+        &mut self,
+        p: &Painter,
+        layer: &Layer,
+        value: String,
+        pos: Pos2,
+        zoom: f32,
+        tint: Color32,
+    ) {
+        if value.is_empty() {
+            return;
+        }
+        let size = layer.font_size as i32;
+        if self.size != size || self.family != layer.font_family || self.text != value {
+            self.family.clone_from(&layer.font_family);
+            self.size = size;
+            self.text = value;
+            self.image = media::text_mask(layer, &self.text)
+                .ok()
+                .map(|(mask, x, y)| {
+                    let size = [mask.width() as usize, mask.height() as usize];
+                    let pixels = mask
+                        .into_raw()
+                        .into_iter()
+                        .map(Color32::from_white_alpha)
+                        .collect();
+                    let texture = p.ctx().load_texture(
+                        "OLED text",
+                        ColorImage::new(size, pixels),
+                        TextureOptions::LINEAR,
+                    );
+                    (texture, vec2(x as f32, y as f32))
+                });
+        }
+        if let Some((tex, offset)) = &self.image {
+            let dst = Rect::from_min_size(pos - *offset * zoom, tex.resolution_vec2() * zoom);
+            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+            if layer.text_shadow {
+                let shadow = (layer.font_size * 0.075).max(5.).floor() * zoom;
+                p.image(
+                    tex.id(),
+                    dst.translate(Vec2::splat(shadow)),
+                    uv,
+                    Color32::from_black_alpha(170),
+                );
+            }
+            p.image(tex.id(), dst, uv, tint);
+        } else {
+            p.text(
+                pos,
+                Align2::LEFT_TOP,
+                &self.text,
+                FontId::proportional((size as f32 * zoom).max(2.)),
+                tint,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn click(pos: Pos2) -> Vec<Event> {
+        let mut events = vec![Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        events
+    }
+    fn key(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn installed_families_render_distinct_masks() {
+        let fonts = platform::font_families();
+        assert!(
+            fonts
+                .windows(2)
+                .all(|w| w[0].to_lowercase() < w[1].to_lowercase())
+        );
+        assert!(fonts.iter().all(|f| !f.is_empty() && !f.starts_with('@')));
+        let mask = |family: &str| {
+            assert!(fonts.iter().any(|f| f == family));
+            let layer = Layer {
+                font_family: family.into(),
+                font_size: 64.,
+                ..Default::default()
+            };
+            media::text_mask(&layer, "Silah 42").unwrap().0
+        };
+        assert_ne!(mask("Arial"), mask("Courier New"));
+    }
+
+    #[test]
+    fn preview_reuses_glyphs_until_the_typeface_changes() {
+        let ctx = Context::default();
+        let mut cache = Preview::default();
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            let mut paint = |name: &str, x: f32| {
+                let layer = Layer {
+                    font_family: name.to_string(),
+                    font_size: 48.,
+                    ..Default::default()
+                };
+                cache.paint(ui.painter(), &layer, "42".into(), pos2(x, 0.), 0.5, TEXT);
+                cache.image.as_ref().unwrap().0.id()
+            };
+            let first = paint("Arial", 0.);
+            assert_eq!(first, paint("Arial", 25.));
+            assert_ne!(first, paint("Courier New", 25.));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn pick_by_mouse_or_keyboard_and_cancel_an_empty_search() {
+        for (dpi, y) in [(1., 90.), (1.5, 400.), (2., 540.)] {
+            let ctx = Context::default();
+            theme(&ctx);
+            let mut picker = Picker::default();
+            let mut family = String::from("Saved font");
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(980., 650.));
+            let mut render = |events, family: &mut String| {
+                let mut raw = RawInput {
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    CentralPanel::no_frame().show(ui, |ui| {
+                        let mut panel = split(
+                            ui,
+                            Rect::from_min_size(pos2(740., y), vec2(210., 95.)),
+                            "fonts",
+                        );
+                        picker.show(&mut panel, 0, family);
+                    });
+                });
+                out.textures_delta.clear();
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => {
+                            Some((t.galley.text().to_string(), t.pos + t.galley.size() * 0.5))
+                        }
+                        _ => None,
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let anchor = render(vec![], &mut family)["Saved font"];
+            render(click(anchor), &mut family);
+            render(vec![], &mut family);
+            render(vec![Event::Text("courier new".into())], &mut family);
+            let items = render(vec![], &mut family);
+            let item = items["Courier New"];
+            assert!(screen.contains(item));
+            render(click(item), &mut family);
+            assert_eq!(family, "Courier New");
+            render(vec![], &mut family);
+            render(click(anchor), &mut family);
+            render(vec![], &mut family);
+            render(vec![Event::Text("Arial".into())], &mut family);
+            render(vec![key(Key::ArrowDown)], &mut family);
+            render(vec![key(Key::ArrowUp)], &mut family);
+            render(vec![key(Key::Enter)], &mut family);
+            assert_eq!(family, "Arial");
+            render(vec![], &mut family);
+            render(click(anchor), &mut family);
+            render(vec![], &mut family);
+            let empty = render(
+                vec![Event::Text("no such typeface xyz".into())],
+                &mut family,
+            );
+            assert!(empty.contains_key("No matching fonts"));
+            render(vec![key(Key::Escape)], &mut family);
+            assert!(!render(vec![], &mut family).contains_key("No matching fonts"));
+            assert_eq!(family, "Arial");
+        }
+    }
+}

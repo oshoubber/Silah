@@ -285,7 +285,7 @@ pub fn thumbnail(l: &Layer) -> io::Result<RgbaImage> {
     ))
 }
 
-fn text_mask(layer: &Layer, text: &str) -> io::Result<image::GrayImage> {
+pub(crate) fn text_mask(layer: &Layer, text: &str) -> io::Result<(image::GrayImage, u32, u32)> {
     use std::ptr::null_mut;
     use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::*};
     let name: Vec<u16> = layer.font_family.encode_utf16().chain([0]).collect();
@@ -342,13 +342,19 @@ fn text_mask(layer: &Layer, text: &str) -> io::Result<image::GrayImage> {
         TextOutW(dc, 0, 0, text.as_ptr(), text.len() as i32);
         GdiFlush();
         let b = std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize);
+        let (mut ix, mut iy) = (w as u32, h as u32);
         let mask = image::GrayImage::from_fn(w as u32, h as u32, |x, y| {
-            image::Luma([b[((y * w as u32 + x) * 4) as usize]])
+            let alpha = b[((y * w as u32 + x) * 4) as usize];
+            if alpha != 0 {
+                ix = ix.min(x);
+                iy = iy.min(y);
+            }
+            image::Luma([alpha])
         });
         DeleteDC(dc);
         DeleteObject(font);
         DeleteObject(bmp);
-        Ok(mask)
+        Ok((mask, ix, iy))
     }
 }
 // The device accepts portrait scans. Draw only occupied pixels into that
@@ -417,14 +423,7 @@ fn render(scene: &Scene, s: &Snapshot, overlay: bool, portrait: bool) -> io::Res
                 if text.is_empty() {
                     continue;
                 }
-                let mask = text_mask(l, &text)?;
-                let (mut ix, mut iy) = (mask.width(), mask.height());
-                for (a, b, p) in mask.enumerate_pixels() {
-                    if p[0] != 0 {
-                        ix = ix.min(a);
-                        iy = iy.min(b)
-                    }
-                }
+                let (mask, ix, iy) = text_mask(l, &text)?;
                 let mut draw = |c: [u8; 4], offset: i64| {
                     let run = RgbaImage::from_fn(mask.width(), mask.height(), |a, b| {
                         Rgba([

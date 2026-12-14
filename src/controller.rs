@@ -289,8 +289,10 @@ impl Devices {
             self.board = None;
             self.ramps.retain(|id, _| !id.starts_with("/lpc/"));
         }
+        let receiver = locate(&u, RECEIVER);
+        s.p28_usb_present = receiver.is_some();
         if self.p28.is_none() {
-            self.p28 = locate(&u, RECEIVER).and_then(|p| Usb::open(p, 64))
+            self.p28 = receiver.and_then(|p| Usb::open(p, 64))
         }
         if let Some(p) = &self.p28 {
             let mut q = [0u8; 64];
@@ -301,7 +303,7 @@ impl Devices {
             {
                 s.fans.push(Output {
                     id: P28.into(),
-                    name: "P28 fan output".into(),
+                    name: "P28 fan group".into(),
                     rpm: Some((((v[29] & 15) as u32) << 8) + v[30] as u32),
                 })
             } else {

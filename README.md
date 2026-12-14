@@ -27,7 +27,7 @@ With the editor closed, we measured the controller, GPU reader and optional CPU 
 
 - **Small download.** Silah ships as one native Rust executable and uses Windows’ built-in video codecs.
 - **Lower memory use.** Closing the editor releases its graphics resources. The tray controller keeps cooling and OLED playback running.
-- **Less idle work.** Extra sensor polling stops when the dashboard is hidden. The animated background pauses after 10 seconds of inactivity or when the window loses focus.
+- **Less idle work.** Extra sensor polling stops when the dashboard is hidden. The animated background pauses when the editor loses focus or is minimized.
 - **Efficient playback.** Silah streams cached video in small blocks and updates live readings without re-encoding the loop.
 
 > Hardware control is experimental. Verify fan assignments before enabling control and keep firmware thermal protection enabled.

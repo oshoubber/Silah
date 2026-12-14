@@ -7,13 +7,13 @@ use eframe::{
     glow::{self, HasContext},
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub struct Glass {
     program: glow::Program,
     vao: glow::VertexArray,
     sim: lagoon::Simulation,
-    last_tick: AtomicU64,
+    last_time: AtomicU32,
     window: Option<glow::UniformLocation>,
     pane: Option<glow::UniformLocation>,
     style: Option<glow::UniformLocation>,
@@ -69,14 +69,12 @@ impl Glass {
                 program,
                 vao,
                 sim,
-                last_tick: AtomicU64::new(0),
+                last_time: AtomicU32::new(f32::NAN.to_bits()),
                 window: get("windowSize"),
                 pane: get("pane"),
                 style: get("style"),
             });
-            gl.use_program(Some(program));
-            gl.uniform_1_i32(get("previous").as_ref(), 1);
-            gl.use_program(None);
+
             ctx.data_mut(|d| d.insert_temp(Id::unique("glass"), g.clone()));
             Ok(g)
         }
@@ -93,62 +91,39 @@ impl Glass {
 struct Clock {
     previous: Option<f64>,
     elapsed: f64,
-    last_action: Option<f64>,
+    interval: Option<f64>,
 }
 impl Clock {
-    const IDLE: f64 = 10.;
-
-    fn tick(&mut self, now: f64, visible: bool, interaction: bool) -> bool {
+    fn tick(&mut self, now: f64, visible: bool) -> bool {
         if !visible {
-            self.last_action = None;
             self.previous = None;
+            self.interval = None;
             return false;
         }
-        if interaction {
-            self.last_action = Some(now);
+        if let Some(prev) = self.previous.replace(now) {
+            // Smooth small CPU scheduling variations without rounding to a
+            // particular monitor rate or replaying time spent suspended.
+            let dt = (now - prev).clamp(0., 0.05);
+            if dt > 0. {
+                let interval = self.interval.map_or(dt, |last| last + 0.25 * (dt - last));
+                self.interval = Some(interval);
+                self.elapsed += interval;
+            }
         }
-        let remaining = Self::IDLE - (now - *self.last_action.get_or_insert(now));
-        if remaining <= 0. {
-            self.previous = None;
-            return false;
-        }
-        if let Some(prev) = self.previous {
-            // Ease the flow to a stop without reducing the active frame rate.
-            self.elapsed += (now - prev).clamp(0., 0.08) * (remaining / 0.5).min(1.);
-        }
-        self.previous = Some(now);
         true
     }
 }
-fn interacting(input: &InputState) -> bool {
-    // Telemetry and passive mouse movement must not keep the render loop awake.
-    input.pointer.any_down()
-        || input.events.iter().any(|e| {
-            matches!(
-                e,
-                Event::PointerButton { .. }
-                    | Event::MouseWheel { .. }
-                    | Event::Key { .. }
-                    | Event::Text(_)
-                    | Event::Paste(_)
-                    | Event::Zoom(_)
-                    | Event::Touch { .. }
-            )
-        })
-        || !input.raw.dropped_files.is_empty()
-}
 pub fn advance(ui: &Ui) {
-    let (now, foreground, action) = ui.input(|i| {
+    let (now, foreground) = ui.input(|i| {
         (
             i.time,
             i.focused && !i.viewport().minimized.unwrap_or(false),
-            interacting(i),
         )
     });
     let enabled = ui.style().animation_time > 0. && foreground;
     let animate = ui.data_mut(|d| {
         d.get_temp_mut_or_default::<Clock>(Id::unique("lagoon-clock"))
-            .tick(now, enabled, action)
+            .tick(now, enabled)
     });
     if animate {
         // One redraw per swap. The display clock, never the simulation
@@ -188,7 +163,7 @@ pub fn pane(ui: &Ui, r: Rect, radius: f32, depth: f32) {
         }
         return;
     };
-    let (step, blend) = lagoon::phase(elapsed(ui));
+    let seconds = lagoon::phase(elapsed(ui));
     let opacity = ui.opacity();
     ui.painter().add(PaintCallback {
         rect: r,
@@ -200,16 +175,15 @@ pub fn pane(ui: &Ui, r: Rect, radius: f32, depth: f32) {
             // egui_glow restores the program, blend and vertex bindings after the callback.
             unsafe {
                 gl.bind_vertex_array(Some(g.vao));
-                if depth < 0. {
-                    let last = g.last_tick.swap(step, Ordering::Relaxed);
-                    g.sim.advance(gl, last, step);
+                if depth < 0.
+                    && g.last_time.swap(seconds.to_bits(), Ordering::Relaxed) != seconds.to_bits()
+                {
+                    g.sim.advance(gl, seconds);
                 }
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(g.sim.texture(step - 1)));
                 gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(g.sim.texture(step)));
+                gl.bind_texture(glow::TEXTURE_2D, Some(g.sim.texture()));
                 gl.use_program(Some(g.program));
-                gl.uniform_4_f32(g.window.as_ref(), w, h, px, blend);
+                gl.uniform_4_f32(g.window.as_ref(), w, h, px, 0.);
                 gl.uniform_4_f32(
                     g.pane.as_ref(),
                     v.left_px as f32,
@@ -228,31 +202,36 @@ pub fn pane(ui: &Ui, r: Rect, radius: f32, depth: f32) {
 mod clock_tests {
     use super::*;
     #[test]
-    fn idle_stops_redrawing_and_resume_skips_the_gap() {
-        for hz in [60, 240] {
+    fn foreground_flow_never_times_out_and_skips_time_in_tray() {
+        for hz in [60, 120, 144, 165, 240, 360] {
             let mut clock = Clock::default();
-            let redraws = (0..60 * hz)
-                .filter(|i| clock.tick(f64::from(*i) / f64::from(hz), true, false))
-                .count();
-            assert_eq!(redraws, 10 * hz as usize);
+            let dt = 1. / hz as f64;
+            assert!(clock.tick(0., true));
+            for i in 1..=60 * hz {
+                let before = clock.elapsed;
+                assert!(clock.tick(i as f64 * dt, true));
+                assert!((clock.elapsed - before - dt).abs() < 1e-9);
+            }
             let paused = clock.elapsed;
-            assert!(clock.tick(61., true, true));
+            assert!(!clock.tick(61., false));
+            assert!(clock.tick(120., true));
             assert_eq!(paused, clock.elapsed);
-            assert!(clock.tick(61.01, true, false));
-            assert!(clock.elapsed > paused);
-            let held = clock.elapsed;
-            assert!(!clock.tick(61.02, false, true));
-            assert!(!clock.tick(90., false, false));
-            assert!(clock.tick(91., true, false));
-            assert_eq!(held, clock.elapsed);
+            assert!(clock.tick(120. + dt, true));
+            assert!((clock.elapsed - paused - dt).abs() < 1e-9);
         }
     }
+
     #[test]
-    fn passive_motion_does_not_restart_the_background() {
-        let mut input = InputState::default();
-        input.events.push(Event::PointerMoved(pos2(40., 50.)));
-        assert!(!interacting(&input));
-        input.events.push(Event::Text("a".into()));
-        assert!(interacting(&input));
+    fn jitter_is_smoothed_without_accumulating_drift() {
+        let mut clock = Clock::default();
+        let dt = 1. / 240.;
+        clock.tick(0., true);
+        for i in 1..=2400 {
+            let before = clock.elapsed;
+            let delay = if i % 2 == 0 { 0.001 } else { 0. };
+            clock.tick(i as f64 * dt + delay, true);
+            assert!((clock.elapsed - before - dt).abs() < 0.0003);
+        }
+        assert!((clock.elapsed - 10.).abs() < 0.001);
     }
 }

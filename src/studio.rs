@@ -1,6 +1,7 @@
 use crate::model::Scene;
 use crate::{media, model::*, platform, theme::*};
 use eframe::egui::*;
+mod typeface;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
@@ -40,6 +41,8 @@ pub struct Studio {
     single_side: Option<(usize, u8)>,
     textures: BTreeMap<String, Option<TextureHandle>>,
     pending: Option<Preview>,
+    typeface: typeface::Picker,
+    labels: BTreeMap<usize, typeface::Preview>,
 }
 fn key(l: &Layer) -> String {
     let path = l.path().unwrap_or_default();
@@ -179,6 +182,19 @@ fn layer_icon(kind: u8) -> usize {
         .unwrap_or(19)
 }
 
+fn menu_frame() -> Frame {
+    Frame::new()
+        .fill(Color32::from_rgb(22, 35, 43))
+        .stroke((1., Color32::from_rgba_unmultiplied(138, 214, 238, 92)))
+        .inner_margin(8)
+        .corner_radius(14)
+        .shadow(epaint::Shadow {
+            offset: [0, 5],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(100),
+        })
+}
 fn layer_menu(ui: &mut Ui) -> Option<u8> {
     let id = ui.scope_id().with("add-layer");
     let width = ui.available_width();
@@ -229,83 +245,71 @@ fn layer_menu(ui: &mut Ui) -> Option<u8> {
         .fade_in(false)
         .accessibility_parent(anchor.id)
         .show(ui.ctx(), |ui| {
-            Frame::new()
-                .fill(Color32::from_rgb(22, 35, 43))
-                .stroke((1., Color32::from_rgba_unmultiplied(138, 214, 238, 92)))
-                .inner_margin(8)
-                .corner_radius(14)
-                .shadow(epaint::Shadow {
-                    offset: [0, 5],
-                    blur: 16,
-                    spread: 0,
-                    color: Color32::from_black_alpha(100),
-                })
-                .show(ui, |ui| {
-                    ui.set_width(width - 18.);
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    let mut responses = Vec::with_capacity(9);
-                    for (title, kinds) in [
-                        ("Content", &[7u8, 0, 4, 5, 6][..]),
-                        ("Live readings", &[1u8, 2, 3, 8][..]),
-                    ] {
-                        let r = row(ui, 24.);
-                        let caption = ui.painter().text(
-                            r.left_center() + vec2(9., 0.),
-                            Align2::LEFT_CENTER,
-                            title,
-                            bold(12.),
-                            DIM,
+            menu_frame().show(ui, |ui| {
+                ui.set_width(width - 18.);
+                ui.spacing_mut().item_spacing.y = 2.;
+                let mut responses = Vec::with_capacity(9);
+                for (title, kinds) in [
+                    ("Content", &[7u8, 0, 4, 5, 6][..]),
+                    ("Live readings", &[1u8, 2, 3, 8][..]),
+                ] {
+                    let r = row(ui, 24.);
+                    let caption = ui.painter().text(
+                        r.left_center() + vec2(9., 0.),
+                        Align2::LEFT_CENTER,
+                        title,
+                        bold(12.),
+                        DIM,
+                    );
+                    ui.painter().hline(
+                        caption.right() + 10.0..=r.right() - 10.,
+                        r.center().y,
+                        (1., LINE),
+                    );
+                    for &kind in kinds {
+                        let name = KINDS[kind as usize];
+                        let r = row(ui, height);
+                        let res = hit(ui, r, kind, name, false);
+                        let a = hover(ui, &res);
+                        let down = motion(ui, res.id.with("down"), res.is_pointer_button_down_on());
+                        ui.painter().rect_filled(r, 8, SELECT.gamma_multiply(a));
+                        ui.painter().rect_stroke(
+                            r,
+                            8,
+                            (1., BLUE.gamma_multiply(a * 0.5 + down * 0.5)),
+                            StrokeKind::Inside,
                         );
-                        ui.painter().hline(
-                            caption.right() + 10.0..=r.right() - 10.,
-                            r.center().y,
-                            (1., LINE),
+                        icon(
+                            ui.painter(),
+                            r.left_center() + vec2(20., 0.),
+                            layer_icon(kind),
+                            DIM.lerp_to_gamma(BLUE, a),
                         );
-                        for &kind in kinds {
-                            let name = KINDS[kind as usize];
-                            let r = row(ui, height);
-                            let res = hit(ui, r, kind, name, false);
-                            let a = hover(ui, &res);
-                            let down =
-                                motion(ui, res.id.with("down"), res.is_pointer_button_down_on());
-                            ui.painter().rect_filled(r, 8, SELECT.gamma_multiply(a));
-                            ui.painter().rect_stroke(
-                                r,
-                                8,
-                                (1., BLUE.gamma_multiply(a * 0.5 + down * 0.5)),
-                                StrokeKind::Inside,
-                            );
-                            icon(
-                                ui.painter(),
-                                r.left_center() + vec2(20., 0.),
-                                layer_icon(kind),
-                                DIM.lerp_to_gamma(BLUE, a),
-                            );
-                            label(
-                                ui,
-                                r.left_center() + vec2(40., 0.),
-                                name,
-                                14.,
-                                TEXT.lerp_to_gamma(BLUE, a),
-                            );
-                            if res.clicked() {
-                                picked = Some(kind);
-                            }
-                            responses.push(res);
+                        label(
+                            ui,
+                            r.left_center() + vec2(40., 0.),
+                            name,
+                            14.,
+                            TEXT.lerp_to_gamma(BLUE, a),
+                        );
+                        if res.clicked() {
+                            picked = Some(kind);
                         }
+                        responses.push(res);
                     }
-                    for (key, step) in [(Key::ArrowDown, 1), (Key::ArrowUp, responses.len() - 1)] {
-                        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
-                            let next = responses
-                                .iter()
-                                .position(Response::has_focus)
-                                .map_or(if step == 1 { 0 } else { responses.len() - 1 }, |i| {
-                                    (i + step) % responses.len()
-                                });
-                            responses[next].request_focus();
-                        }
+                }
+                for (key, step) in [(Key::ArrowDown, 1), (Key::ArrowUp, responses.len() - 1)] {
+                    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                        let next = responses
+                            .iter()
+                            .position(Response::has_focus)
+                            .map_or(if step == 1 { 0 } else { responses.len() - 1 }, |i| {
+                                (i + step) % responses.len()
+                            });
+                        responses[next].request_focus();
                     }
-                });
+                }
+            });
         });
     let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     if picked.is_some() || escape || (!anchor.clicked() && menu.response.clicked_elsewhere()) {
@@ -339,6 +343,7 @@ impl Studio {
     }
     pub fn clear_textures(&mut self) {
         self.textures.clear();
+        self.labels.clear();
         self.pending = None;
     }
     fn select_group(&mut self, scene: &Scene, name: &str) {
@@ -556,6 +561,12 @@ impl Studio {
                 }
             }
         }
+        self.labels.retain(|&i, _| {
+            scene
+                .layers
+                .get(i)
+                .is_some_and(|l| !matches!(l.kind, 4..=7))
+        });
         for (i, l) in scene.layers.iter().enumerate().rev() {
             let b = bounds(l);
             let [red, g, blue, a] = crate::model::rgba(&l.color);
@@ -577,18 +588,10 @@ impl Studio {
                     }
                 }
                 _ => {
-                    let text = l.label(s);
-                    let f = FontId::proportional((z * l.font_size).clamp(2., 500.));
-                    if l.text_shadow {
-                        p.text(
-                            b.min + vec2(3., 3.) * z,
-                            Align2::LEFT_TOP,
-                            &text,
-                            f.clone(),
-                            Color32::BLACK,
-                        );
-                    }
-                    p.text(b.min, Align2::LEFT_TOP, text, f, c);
+                    self.labels
+                        .entry(i)
+                        .or_default()
+                        .paint(&p, l, l.label(s), b.min, z, c);
                 }
             }
             if self.selection.contains(&i) {
@@ -716,7 +719,7 @@ impl Studio {
                 }
                 if !matches!(l.kind, 4..=7) {
                     sub(ui, "Typeface");
-                    ui.text_edit_singleline(&mut l.font_family);
+                    self.typeface.show(ui, i, &mut l.font_family);
                     ui.horizontal(|ui| {
                         ui.add(
                             DragValue::new(&mut l.font_size)

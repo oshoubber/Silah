@@ -2,11 +2,11 @@
 uniform vec4 windowSize, pane, style;
 out vec4 outputColor;
 
-uniform sampler2D velocity, previous;
+uniform sampler2D velocity;
 vec2 current(vec2 uv) {
-    return mix(texture(previous,uv).xy,texture(velocity,uv).xy,windowSize.w);
+    return texture(velocity,uv).xy;
 }
-// Lagoon, interpolated in linear light. Pale mint marks the fastest currents.
+// Lagoon in linear light. Pale mint marks the fastest currents.
 vec3 pool(vec2 uv, float frost) {
     vec2 v=current(uv);
     if(frost>0.) {

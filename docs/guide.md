@@ -31,6 +31,7 @@ Choose an output, then select **Device default**, **Fixed speed** or **Temperatu
 - **Identify** runs an eligible fan output at full speed for five seconds. This excludes the pump.
 - **Rename** edits the name in the device header. Press Enter or click **Done** to finish, or Escape to cancel.
 - **Ports with no RPM** includes stopped fans and unoccupied ports. Silah keeps assignments for disconnected devices.
+- The pump and radiator fans report separately. A supported P28 USB receiver shows one **P28 fan group** for all three fans. If it’s missing, check the receiver’s own USB connection and press **F5**. Silah can’t read a wireless-only group through the pump.
 - **Settings → Sensors and fans → Advanced cooling** controls the update interval, temperature threshold and speed change limit. After three consecutive missing readings, Silah requests full speed for the affected managed curve.
 
 ### Motherboard headers
@@ -48,6 +49,7 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 ## Display studio
 
 - Drop media onto the canvas or choose **Add layer**. Drag layers to move them or use the lower-right handle to resize them. Drag rows in **Layers** to change the stacking order.
+- For text, clocks and live readings, open **Typeface** to search installed Windows font families. Pick a name or use the arrow keys and Enter. Reopen the list after installing a font.
 - Ctrl-click to select multiple layers. Click a grouped item once for the group, then again for the individual member. Select the group heading to move everything together.
 - Choose **Both** for one continuous crop across Front and Curve. If choosing one side would leave the other empty, Silah keeps **Both** selected. Use **Use Front only** or **Use Curve only** in the Inspector to leave the other side empty intentionally.
 - Scroll over selected media to zoom from 1× to 20× around the pointer. Drag to pan even at 1×. **Center** preserves zoom and **Reset** restores the original framing. The first decoded frame stays visible during edits.

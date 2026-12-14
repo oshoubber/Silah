@@ -323,6 +323,8 @@ pub struct Snapshot {
     pub lights: Vec<(String, String)>,
     pub oled: bool,
     pub telemetry: bool,
+    #[serde(default)]
+    pub p28_usb_present: bool,
     pub cpu_source: String,
     pub blocked: bool,
 }

@@ -149,6 +149,48 @@ pub fn motion() -> bool {
     }
     enabled != 0
 }
+
+// Use the same Windows font mapper as the OLED renderer, including fonts
+// installed for just this user. A family can appear under several charsets.
+pub fn font_families() -> Vec<String> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe extern "system" fn collect(
+        font: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        data: LPARAM,
+    ) -> i32 {
+        // EnumFontFamiliesExW calls synchronously while the vector is borrowed.
+        let face = unsafe { &(*font).lfFaceName };
+        let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+        if end > 0 && face[0] != b'@' as u16 {
+            unsafe { &mut *(data as *mut Vec<String>) }
+                .push(String::from_utf16_lossy(&face[..end]));
+        }
+        1
+    }
+    let mut names = Vec::<String>::new();
+    let query = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if !dc.is_null() {
+            EnumFontFamiliesExW(
+                dc,
+                &query,
+                Some(collect),
+                (&mut names as *mut Vec<String>) as LPARAM,
+                0,
+            );
+            DeleteDC(dc);
+        }
+    }
+    names.sort_by_cached_key(|name| name.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
 pub fn system_tool(name: &str) -> io::Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;

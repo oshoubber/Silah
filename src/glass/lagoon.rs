@@ -1,14 +1,15 @@
-//! Two low-resolution snapshots of the moving light field are shared by
-//! every panel. Interpolate on each display refresh without redoing the field.
+//! One shared low-resolution flow texture per frame. The field is analytic,
+//! so evaluating it at the actual animation time needs no simulation history.
 use super::{HasContext, glow, link};
 
 const W: i32 = 384;
 const H: i32 = 248;
-const SAMPLES_PER_SECOND: f64 = 12.;
 
-pub(super) fn phase(seconds: f64) -> (u64, f32) {
-    let t = seconds * SAMPLES_PER_SECOND;
-    (2 + t.floor() as u64, t.fract() as f32)
+// All temporal frequencies in lagoon.glsl are multiples of 0.01 rad/s.
+// Wrap on their common period to retain sub-frame precision on long runs.
+const PERIOD: f64 = std::f64::consts::TAU * 100.;
+pub(super) fn phase(seconds: f64) -> f32 {
+    (seconds % PERIOD) as f32
 }
 
 struct Target {
@@ -69,50 +70,40 @@ impl Target {
 }
 pub(super) struct Simulation {
     program: glow::Program,
-    targets: Vec<Target>,
+    target: Target,
     seconds: Option<glow::UniformLocation>,
 }
 impl Simulation {
     pub(super) fn create(gl: &glow::Context) -> Result<Self, String> {
         let program = link(gl, include_str!("../lagoon.glsl"))?;
         unsafe {
-            let get = |n| gl.get_uniform_location(program, n);
-            let mut sim = Self {
-                program,
-                targets: Vec::with_capacity(2),
-                seconds: get("seconds"),
-            };
             let old = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
             let scissor = gl.is_enabled(glow::SCISSOR_TEST);
             gl.disable(glow::SCISSOR_TEST);
-            let result = (0..2).try_for_each(|_| {
-                sim.targets.push(Target::create(gl)?);
-                Ok::<_, String>(())
-            });
+            let result = Target::create(gl);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, old);
             gl.bind_texture(glow::TEXTURE_2D, None);
             if scissor {
                 gl.enable(glow::SCISSOR_TEST);
             }
-            result.inspect_err(|_| sim.destroy(gl))?;
-            Ok(sim)
+            let target = result.inspect_err(|_| gl.delete_program(program))?;
+            Ok(Self {
+                program,
+                target,
+                seconds: gl.get_uniform_location(program, "seconds"),
+            })
         }
     }
     pub(super) fn destroy(&self, gl: &glow::Context) {
-        for target in &self.targets {
-            target.destroy(gl);
-        }
+        self.target.destroy(gl);
         unsafe {
             gl.delete_program(self.program);
         }
     }
-    pub(super) fn texture(&self, tick: u64) -> glow::Texture {
-        self.targets[(tick & 1) as usize].texture
+    pub(super) fn texture(&self) -> glow::Texture {
+        self.target.texture
     }
-    pub(super) fn advance(&self, gl: &glow::Context, start: u64, end: u64) {
-        if start >= end {
-            return;
-        }
+    pub(super) fn advance(&self, gl: &glow::Context, seconds: f32) {
         // Preserve the actual render target for egui screenshots and the real
         // window. The callback already has the full-screen triangle VAO bound.
         unsafe {
@@ -125,17 +116,9 @@ impl Simulation {
             gl.disable(glow::BLEND);
             gl.viewport(0, 0, W, H);
             gl.use_program(Some(self.program));
-            for tick in (start + 1).max(end - 1)..=end {
-                gl.bind_framebuffer(
-                    glow::DRAW_FRAMEBUFFER,
-                    Some(self.targets[(tick & 1) as usize].frame),
-                );
-                gl.uniform_1_f32(
-                    self.seconds.as_ref(),
-                    ((tick - 1) as f64 / SAMPLES_PER_SECOND) as f32,
-                );
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            }
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.target.frame));
+            gl.uniform_1_f32(self.seconds.as_ref(), seconds);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target);
             gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
             if scissor {
@@ -154,19 +137,15 @@ mod tests {
     #[test]
     fn each_refresh_has_a_distinct_flow_position() {
         for rate in [60, 120, 144, 165, 240, 360] {
-            let mut prev = phase(0.);
-            for i in 1..=rate * 3 {
-                let next = phase(i as f64 / rate as f64);
-                assert!(next > prev);
-                let d = (next.0 - prev.0) as f64 + (next.1 - prev.1) as f64;
-                assert!((d - SAMPLES_PER_SECOND / rate as f64).abs() < 1.0e-6);
-                prev = next;
+            for start in [0., 86400.] {
+                let mut prev = phase(start);
+                for i in 1..=rate * 3 {
+                    let next = phase(start + i as f64 / rate as f64);
+                    assert!(next > prev);
+                    prev = next;
+                }
             }
         }
-    }
-    #[test]
-    fn starts_with_two_valid_snapshots() {
-        assert_eq!(phase(0.), (2, 0.));
-        assert_eq!(phase(1. / SAMPLES_PER_SECOND), (3, 0.));
+        assert_eq!(phase(PERIOD), phase(0.));
     }
 }
