@@ -16,6 +16,8 @@ To explore the interface with simulated readings, run `Silah.exe --demo`.
 
 ## Updating Silah
 
+**Upgrading from a version before 0.4.19?** Exit Silah from the tray, replace your EXE with the [latest download](https://github.com/oshoubber/Silah/releases/latest/download/Silah.exe) and reopen it. Your saved profiles stay in your Windows account. Future updates can run inside Silah.
+
 When a new version is available, click the download arrow next to Settings. Silah verifies the download and reopens in place. Finish any sensor setup and save or revert edits in each profile first. The sensor installer runs separately, only when you request it.
 
 Open **Settings → About Silah** to check now or turn off daily checks. If Windows blocks the update, exit Silah and put the EXE in a folder you can write to.
@@ -31,6 +33,8 @@ Open **Settings → About Silah** to check now or turn off daily checks. If Wind
 | X870E AORUS MASTER | Optional motherboard fan control on supported headers |
 
 ## Cooling
+
+The graph shows temperature in °C along the bottom and target speed in percent on the left. Hover over a point or drag it to see both values. The green line marks the current temperature.
 
 Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. Click the **Apply** checkmark in the same panel to try the selected speed immediately. **Save** writes the profile for future launches and profile switches. **Revert** undoes an unsaved trial. The checkmark stays gray until the speed settings differ from the current selection. The Fan control switch affects all assigned outputs. The curve is shared. Select the temperature source for each output separately. Drag curve points or right-click to enter a value or remove a point.
 

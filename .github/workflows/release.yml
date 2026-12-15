@@ -83,6 +83,8 @@ jobs:
           $notes = @'
           Download **Silah.exe** for Windows x64, or extract the same executable from **Silah-win-x64.zip**. No installation is required. Windows may show an unknown publisher. Silah verifies in-app updates with a signed manifest. Compare the SHA-256 hash with SHA256SUMS.txt before running.
 
-          Exit older copies before launching. Review fan assignments before enabling control. The CPU sensor is optional and requires Windows approval.
+          **Upgrading from before v0.4.19?** Exit Silah from the tray, replace your EXE once and reopen it. Saved profiles stay in your Windows account. Future versions appear beside Settings. You can also check in Settings → About Silah.
+
+          Review fan assignments before enabling control. The CPU sensor is optional and requires Windows approval.
           '@
           gh release create $env:TAG dist/Silah.exe target/portable/Silah-win-x64.zip target/portable/SHA256SUMS.txt target/portable/update.json target/portable/update.json.sig --title "Silah $version" --notes $notes --generate-notes --target $env:GITHUB_SHA --latest

@@ -987,6 +987,43 @@ impl eframe::App for App {
         }
     }
 }
+fn curve_handle(p: &Painter, at: Pos2, hot: f32, press: f32) {
+    let radius = 5.8 + 1.4 * hot - 0.7 * press;
+    crate::hardware::glow(
+        p,
+        at,
+        Vec2::splat(12. + 4. * hot),
+        BLUE.gamma_multiply(0.48 + 0.36 * hot),
+    );
+    // A white highlight falls off toward the cool lower edge. The last
+    // half-pixel feathers the perimeter without a dark outline.
+    const N: u32 = 32;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(at - vec2(0.18, 0.32) * radius, Color32::WHITE);
+    for (ring, distance) in [radius - 1., radius, radius + 0.65].into_iter().enumerate() {
+        let base = 1 + ring as u32 * N;
+        for i in 0..N {
+            let d = Vec2::angled(std::f32::consts::TAU * i as f32 / N as f32);
+            let shade = (0.5 + 0.42 * d.y + 0.12 * d.x).clamp(0., 1.);
+            let color = match ring {
+                0 => TEXT.lerp_to_gamma(Color32::from_rgb(138, 216, 237), shade),
+                1 => Color32::WHITE.lerp_to_gamma(Color32::from_rgb(84, 179, 211), shade),
+                _ => Color32::TRANSPARENT,
+            };
+            mesh.colored_vertex(at + d * distance, color);
+            let a = base + i;
+            let b = base + (i + 1) % N;
+            if ring == 0 {
+                mesh.add_triangle(0, a, b);
+            } else {
+                mesh.add_triangle(a - N, a, b);
+                mesh.add_triangle(a - N, b, b - N);
+            }
+        }
+    }
+    p.add(mesh);
+}
+
 fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
     let (r, _) = ui.allocate_exact_size(
         vec2(
@@ -997,7 +1034,7 @@ fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
     );
     let p = ui.painter().clone();
     p.rect_filled(r, 12, Color32::from_black_alpha(86));
-    let b = Rect::from_min_max(r.min + vec2(45., 18.), r.max - vec2(21., 30.));
+    let b = Rect::from_min_max(r.min + vec2(47., 19.), r.max - vec2(25., 33.));
     let lo = points
         .first()
         .map_or(20., |p| p.temperature.min(20.))
@@ -1019,12 +1056,18 @@ fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
             DIM,
         );
     }
-    for i in 0..=6 {
-        let v = lo + (hi - lo) * i as f32 / 6.;
+    let intervals = (b.width() / 52.).floor().clamp(2., 8.);
+    let step = ((hi - lo) / (5. * intervals)).ceil() as usize * 5;
+    for v in (0..=120).step_by(step) {
+        let v = v as f32;
+        if !(lo..=hi).contains(&v) {
+            continue;
+        }
+        p.vline(x(v), b.y_range(), (1., LINE.gamma_multiply(0.55)));
         p.text(
-            pos2(x(v), b.bottom() + 15.),
+            pos2(x(v), b.bottom() + 17.),
             Align2::CENTER_CENTER,
-            format!("{v:.0}°"),
+            format!("{v:.0}°C"),
             FontId::proportional(11.),
             DIM,
         );
@@ -1032,14 +1075,10 @@ fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
     if let Some(t) = temp {
         p.vline(x(t), b.y_range(), (1., MINT));
     }
-    // Keep every segment and fill behind both handles, including the join.
     let position = |p: &Point| pos2(x(p.temperature), y(p.duty));
-    for pair in points.windows(2) {
-        let [a, z] = [position(&pair[0]), position(&pair[1])];
-        dashboard::fill_under(&p, a, z, b.bottom(), BLUE);
-        p.line_segment([a, z], (2.5, BLUE));
-    }
     let mut del = None;
+    let mut handles = Vec::with_capacity(points.len());
+    let mut active = None;
     for i in 0..points.len() {
         let dot = position(&points[i]);
         let a = ui
@@ -1054,9 +1093,11 @@ fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
             a.id.with("hot"),
             a.hovered() || a.dragged() || a.has_focus(),
         );
-        let radius = 5. + hot * 1.5;
-        p.circle_filled(dot, radius + 1.5, BG);
-        p.circle_filled(dot, radius, BLUE.lerp_to_gamma(TEXT, hot * 0.65));
+        let press = motion(ui, a.id.with("press"), a.is_pointer_button_down_on());
+        handles.push((hot, press));
+        if a.hovered() || a.dragged() {
+            active = Some(i);
+        }
         if a.dragged()
             && let Some(pos) = a.interact_pointer_pos()
         {
@@ -1089,10 +1130,38 @@ fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
                 ui.close();
             }
         });
-        a.on_hover_text(format!(
-            "{}°C   ·   {}%    Right-click to edit",
-            points[i].temperature, points[i].duty
-        ));
+        a.on_hover_text("Right-click to edit");
+    }
+    // Draw from the updated values, with every join behind the handles.
+    for pair in points.windows(2) {
+        let [a, z] = [position(&pair[0]), position(&pair[1])];
+        dashboard::fill_under(&p, a, z, b.bottom(), BLUE);
+        p.line_segment([a, z], (2.5, BLUE));
+    }
+    for (point, &(hot, _)) in points.iter().zip(&handles) {
+        if hot > 0. {
+            let dot = position(point);
+            let guide = (1., BLUE.gamma_multiply(0.52 * hot));
+            p.hline(b.left()..=dot.x, dot.y, guide);
+            p.vline(dot.x, dot.y..=b.bottom(), guide);
+        }
+    }
+    for (point, (hot, press)) in points.iter().zip(handles) {
+        curve_handle(&p, position(point), hot, press);
+    }
+    if let Some(i) = active {
+        let point = &points[i];
+        let dot = position(point);
+        let text = format!("{}°C   ·   {}%", point.temperature, point.duty);
+        let galley = p.layout_no_wrap(text, bold(12.), TEXT);
+        let size = galley.size() + vec2(18., 9.);
+        let above = dot.y > r.top() + size.y + 18.;
+        let center = dot + vec2(0., if above { -1. } else { 1. }) * (14. + size.y / 2.);
+        let center = r.shrink2(size * 0.5 + Vec2::splat(4.)).clamp(center);
+        let badge = Rect::from_center_size(center, size);
+        p.rect_filled(badge, 8, FIELD);
+        p.rect_stroke(badge, 8, (1., BLUE.gamma_multiply(0.6)), StrokeKind::Inside);
+        p.galley(badge.center() - galley.size() * 0.5, galley, TEXT);
     }
     if let Some(i) = del {
         points.remove(i);
@@ -1125,18 +1194,27 @@ mod ui_tests {
             });
             out.textures_delta.clear();
             let mut dots = 0;
+            let mut units = false;
             for s in out.shapes {
                 match s.shape {
-                    Shape::LineSegment { .. } | Shape::Mesh(_) => assert_eq!(dots, 0),
-                    Shape::Circle(c) => {
-                        assert!(s.clip_rect.contains_rect(c.visual_bounding_rect()));
-                        assert_eq!(c.fill, if dots % 2 == 0 { BG } else { BLUE });
+                    Shape::LineSegment { .. } => assert_eq!(dots, 0),
+                    Shape::Text(t) => units |= t.galley.text().ends_with("°C"),
+                    Shape::Mesh(m) if m.vertices.len() == 97 => {
+                        assert!(m.is_valid());
+                        assert!(s.clip_rect.contains_rect(m.calc_bounds()));
+                        assert_eq!(m.vertices[0].color, Color32::WHITE);
+                        assert!(
+                            m.vertices[65..]
+                                .iter()
+                                .all(|v| v.color == Color32::TRANSPARENT)
+                        );
                         dots += 1;
                     }
                     _ => {}
                 }
             }
-            assert_eq!(dots, points.len() * 2);
+            assert!(units);
+            assert_eq!(dots, points.len());
         }
     }
     struct Preview {

@@ -22,9 +22,9 @@ public static class PrivateSilahQA {
 }
 '@
 $expected=@{
-  success='0.4.15 healthy'; rollback='previous version was restored'; park='Save or revert'
+  success='0.4.19 healthy'; rollback='previous version was restored'; park='Save or revert'
   failhelper='could not verify the handoff'; tampered='release signature'; incomplete='incomplete'
-  offline='silent offline'; current='0.4.14 current'; protected='writable installation folder'; radiator='preview'
+  offline='silent offline'; current='0.4.18 current'; protected='writable installation folder'; radiator='preview'
 }
 $run=(New-Item -ItemType Directory -Path ("run-"+[guid]::NewGuid().ToString('N').Substring(0,6))).FullName
 Write-Output $run
@@ -35,15 +35,15 @@ foreach($case in $Cases){
   $env:SILAH_CASE=$case
   $env:LOCALAPPDATA=$folder
   $exe=Join-Path $folder 'My Silah.exe'
-  Copy-Item -LiteralPath 'v0.4.14/Silah.exe' -Destination $exe
-  Copy-Item -LiteralPath 'v0.4.15' -Destination $folder -Recurse
-  $tag=if($case -eq 'current'){'v0.4.14'}else{'v0.4.15'}
+  Copy-Item -LiteralPath 'v0.4.18/Silah.exe' -Destination $exe
+  Copy-Item -LiteralPath 'v0.4.19' -Destination $folder -Recurse
+  $tag=if($case -eq 'current'){'v0.4.18'}else{'v0.4.19'}
   $assets=foreach($name in 'Silah.exe','update.json','update.json.sig'){@{name=$name;state='uploaded'}}
   if($case -ne 'offline'){
     @{draft=$false;prerelease=$false;tag_name=$tag;assets=$assets}|ConvertTo-Json -Depth 5 -Compress|Set-Content -LiteralPath (Join-Path $folder 'latest') -Encoding utf8NoBOM
   }
-  if($case -eq 'tampered'){[IO.File]::WriteAllBytes("$folder\v0.4.15\update.json.sig",[byte[]]::new(64))}
-  if($case -eq 'incomplete'){[IO.File]::WriteAllBytes("$folder\v0.4.15\Silah.exe",[byte[]]::new(1024))}
+  if($case -eq 'tampered'){[IO.File]::WriteAllBytes("$folder\v0.4.19\update.json.sig",[byte[]]::new(64))}
+  if($case -eq 'incomplete'){[IO.File]::WriteAllBytes("$folder\v0.4.19\Silah.exe",[byte[]]::new(1024))}
   if($case -eq 'protected'){(Get-Item -LiteralPath $exe).IsReadOnly=$true}
   $desk=[PrivateSilahQA]::Launch($exe,$folder,"SilahCheck"+[guid]::NewGuid().ToString("N"))
   try{
@@ -56,7 +56,7 @@ foreach($case in $Cases){
     $probes=Get-Content -Path "$folder\process-*"
     $hosts=@($probes|Where-Object {$_ -notmatch '--panel'})
     $expectedHosts=switch($case){success {2} rollback {3} default {1}}
-    $expectedVersion=if($case -eq 'success'){'0.4.15'}else{'0.4.14'}
+    $expectedVersion=if($case -eq 'success'){'0.4.19'}else{'0.4.18'}
     if(!$result -or !$result.Contains($expected[$case]) -or $ver -ne $expectedVersion -or $procs.Count -ne 0 -or
       $hosts.Count -ne $expectedHosts -or ($hosts -notmatch '--read-only') -or
       ($case -eq 'park' -and @($probes -match '--panel').Count -ne 2)) {

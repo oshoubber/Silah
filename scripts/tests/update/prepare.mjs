@@ -35,5 +35,5 @@ transform('src/main.rs','let demo = args.iter()',`
         std::fs::write(root.join("restarted"),"").unwrap();
     }
     let demo = args.iter()`)
-transform('src/platform.rs','let mut reopen = false;', 'if demo {PostMessageW(hwnd,OPEN,0,0);}let mut reopen = false;')
+transform('src/platform.rs','let owner = TrayOwner(hwnd);', 'let owner = TrayOwner(hwnd); if demo {PostMessageW(hwnd,OPEN,0,0);}')
 console.log('Instrumented demo',version)

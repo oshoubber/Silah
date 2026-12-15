@@ -13,7 +13,7 @@ foreach ($item in 'build.rs','LICENSE','.cargo','assets','third_party'){
 Copy-Item -LiteralPath "$PSScriptRoot/prepare.mjs","$PSScriptRoot/driver.rs","$PSScriptRoot/net-fixture.rs" -Destination $lab.FullName
 Push-Location $lab.FullName
 try {
-    foreach ($version in '0.4.14','0.4.15'){
+    foreach ($version in '0.4.18','0.4.19'){
         node prepare.mjs $version
         if ($LASTEXITCODE) {throw 'fixture instrumentation failed'}
         ./scripts/package.ps1
