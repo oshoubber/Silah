@@ -36,7 +36,7 @@ Open **Settings → About Silah** to check now or turn off daily checks. If Wind
 
 The graph shows temperature in °C along the bottom and target speed in percent on the left. Hover over a point or drag it to see both values. The green line marks the current temperature.
 
-Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. Click **Apply** in the same panel to try the selected speed immediately. **Save** writes the profile for future launches and profile switches. **Revert** undoes an unsaved trial. The button stays gray until the speed settings differ from the current selection. The Fan control switch affects all assigned outputs. The curve is shared. Select the temperature source for each output separately. Drag curve points or right-click to enter a value or remove a point.
+Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. Click **Apply** in the same panel to try the selected speed immediately. **Save profile** writes the profile for future launches and profile switches. **Revert** undoes an unsaved trial. The button stays gray until the speed settings differ from the current selection. The Fan control switch affects all assigned outputs. The curve is shared. Select the temperature source for each output separately. Drag curve points or right-click to enter a value or remove a point.
 
 - **Identify** runs an eligible fan output at full speed for five seconds. This excludes the pump.
 - **Rename** edits the name in the device header. Press Enter or click **Done** to finish, or Escape to cancel.
@@ -48,7 +48,7 @@ Choose an output, then select **Device default**, **Fixed speed** or **Temperatu
 
 On the X870E AORUS MASTER with IT8696E, profiles with both supported system fan headers named P28 get one **P28 fans** row. The two readings represent separate tachometer inputs. Silah cannot tell which side of the radiator they run or how many fans share a cable.
 
-Leave **Motherboard** selected to keep the existing settings. Use **Identify** on one header at a time. Select **Both** only if both headers run the intended fans. Choose **Fixed speed** or **Temperature curve**, turn on **Fan control**, and click **Apply**. Check each header’s mode and RPM. Click **Save** to restore that choice at sign-in. These two headers use Silah CPU Sensor, so leave the separate advanced motherboard switch off.
+Leave **Motherboard** selected to keep the existing settings. Use **Identify** on one header at a time. Select **Both** only if both headers run the intended fans. Choose **Fixed speed** or **Temperature curve**, turn on **Fan control**, and click **Apply**. Check each header’s mode and RPM. Click **Save profile** to restore that choice at sign-in. These two headers use Silah CPU Sensor, so leave the separate advanced motherboard switch off.
 
 The service accepts speeds from 30% to 100% for these two outputs from the installing Windows account. It attempts to restore the original settings on release, shutdown, or after 12 seconds without a fresh request. An older sensor can show RPM without supporting speed changes. Use **Update sensor** in Settings to upgrade.
 
@@ -68,9 +68,9 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 
 ## Display studio
 
-- Open **Preset → Save as preset** to name a layout. Choose a preset to switch the canvas, then click **Save** to remember the choice with the current profile. All profiles share the list. Brightness and display power stay with each profile.
+- Open **Display preset** beside Brightness. **Create new** starts blank. **Duplicate** copies the current canvas, including edits, under a new name.
 - Deleting the selected preset restores the last preset you used in this profile that still exists. If none remains in your history, the canvas keeps its layout. Other profiles keep their saved layouts.
-- Editing a layout leaves the original preset intact. If you switch away from an unnamed edit, use **Undo** on the canvas to recover it. Keep linked media files in place.
+- The floppy disk beside the picker saves the current preset. With no preset selected, it lets you name the current canvas. **Save profile** remembers the selected preset, layout, brightness and other settings for this profile. Use **Undo** to recover edits after switching. Keep linked media files in place.
 - Drop media onto the canvas or choose **Add layer**. Drag layers to move them or use the lower-right handle to resize them. Drag rows in **Layers** to change the stacking order.
 - For text, clocks and live readings, open **Typeface** to search installed Windows font families. Use ↑ and ↓ to preview each font on the selected layer. Click or press Enter to keep it, or Escape to cancel. Reopen the list after installing a font.
 - Ctrl-click to select multiple layers. Click a grouped item once for the group, then again for the individual member. Click a group heading to select it and collapse or expand its layers. Drag the heading or use the up and down arrows to move the whole group. Folding a group leaves the OLED unchanged.
@@ -89,7 +89,7 @@ If the OLED stays on its built-in clock, Silah retries the connection up to twic
 
 ## Profiles
 
-Selecting a profile immediately applies its saved settings. **Save** or **Ctrl+S** updates the selected profile. With no profile selected, Save updates the current settings. To create a separate preset, choose **New profile**, enter a name and save.
+Selecting a profile immediately applies its saved settings. **Save profile** or **Ctrl+S** updates the selected profile. With no profile selected, Save profile updates the current settings. To create a separate preset, choose **New profile**, enter a name and save.
 
 Switching profiles keeps unfinished edits for the session. Returning to a profile applies its saved settings and reopens its draft in the editor. **Revert** discards the current edits. Exiting Silah completely discards all unsaved drafts.
 

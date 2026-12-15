@@ -490,8 +490,7 @@ impl Scene {
     }
 }
 impl State {
-    // Store each previous selection once, in visit order. Editing a layer can
-    // detach the canvas before Save as preset, so remember its source then too.
+    // Store each previous selection once, in visit order.
     fn change_preset(&mut self, next: Option<String>) {
         if self.display_preset_id == next {
             return;
@@ -506,13 +505,15 @@ impl State {
     }
 }
 impl Settings {
-    // Presets are snapshots shared across profiles. Edits on the canvas
-    // become a custom layout without changing any other profile.
+    // Moving a layer changes the canvas, never the identity of its preset.
     pub fn selected_preset(&self) -> Option<usize> {
-        self.display_presets.iter().position(|p| {
-            Some(&p.id) == self.state.display_preset_id.as_ref()
-                && p.scene == self.state.display_composition
-        })
+        let id = self.state.display_preset_id.as_ref()?;
+        self.display_presets.iter().position(|p| &p.id == id)
+    }
+
+    pub fn preset_changed(&self) -> bool {
+        self.selected_preset()
+            .is_none_or(|i| self.display_presets[i].scene != self.state.display_composition)
     }
 
     pub fn normalize_presets(&mut self) {
@@ -523,12 +524,11 @@ impl Settings {
                 s.custom_display = None;
             }
             if let Some(id) = &s.display_preset_id
-                && !self
-                    .display_presets
-                    .iter()
-                    .any(|p| p.id == *id && p.scene == s.display_composition)
+                && !self.display_presets.iter().any(|p| &p.id == id)
             {
-                s.change_preset(None);
+                // A deleted link is intentionally empty, unlike an old detached edit.
+                s.display_preset_id = None;
+                s.display_preset_history.clear();
             }
             s.display_preset_history
                 .retain(|id| self.display_presets.iter().any(|p| &p.id == id));
@@ -564,16 +564,25 @@ impl Settings {
     }
 
     pub fn select_preset(&mut self, index: usize) {
-        let custom = self.selected_preset().is_none();
+        let keep_edits = self.preset_changed();
         let state = &mut self.state;
         let preset = &self.display_presets[index];
         if state.display_composition != preset.scene {
             let previous = std::mem::replace(&mut state.display_composition, preset.scene.clone());
-            if custom {
+            if keep_edits {
                 state.custom_display = Some(previous);
             }
         }
         state.change_preset(Some(preset.id.clone()));
+    }
+
+    pub fn create_blank_preset(&mut self, name: String) {
+        let keep_edits = self.preset_changed();
+        let previous = std::mem::take(&mut self.state.display_composition);
+        if keep_edits && !previous.layers.is_empty() {
+            self.state.custom_display = Some(previous);
+        }
+        self.create_preset(name);
     }
 
     pub fn create_preset(&mut self, name: String) {
@@ -611,6 +620,14 @@ pub fn load(dir: &Path) -> (Settings, String) {
                     s.curve = balanced()
                 }
                 s.display_composition.normalize();
+                // 0.4.20 moved the selected ID to the end of history as soon
+                // as a layer changed. Recover only the link, never the old scene.
+                if s.display_preset_id.is_none()
+                    && let Some(id) = s.display_preset_history.last()
+                    && cfg.display_presets.iter().any(|p| &p.id == id)
+                {
+                    s.display_preset_id = s.display_preset_history.pop();
+                }
                 if let Some(scene) = &mut s.custom_display {
                     scene.normalize();
                 }

@@ -617,9 +617,6 @@ impl App {
             TABS[self.tab]
         };
         p.text(pos2(29., 107.), Align2::LEFT_CENTER, title, bold(26.), TEXT);
-        if self.tab == 3 {
-            self.preset_picker(ui);
-        }
         let mut top = split(
             ui,
             Rect::from_min_max(pos2(right - 540., 85.), pos2(right - 29., 129.)),
@@ -969,13 +966,14 @@ impl eframe::App for App {
                 1 | 2 => self.devices(ui, tab == 2),
                 3 => {
                     let mut error = String::new();
-                    let (send, hold) = self.studio.ui(
+                    let (send, hold, preset_rect) = self.studio.ui(
                         ui,
                         &mut self.cfg.state,
                         &self.data,
                         self.armed || self.demo,
                         &mut error,
                     );
+                    self.preset_picker(&mut split(ui, preset_rect, "display-preset"));
                     if !error.is_empty() {
                         self.status.error(error);
                     }
@@ -1489,13 +1487,13 @@ mod ui_tests {
         let combo = render(&mut p, None, "Balanced").unwrap();
         render(&mut p, Some(combo), "Quiet");
         let quiet = render(&mut p, None, "Quiet").unwrap();
-        render(&mut p, Some(quiet), "Save");
+        render(&mut p, Some(quiet), "Save profile");
         assert_eq!(p.app.saved.active_profile_id.as_deref(), Some("quiet"));
         assert_eq!(p.app.saved.state.screen_brightness, 37);
         p.app.cfg.state.screen_brightness = 49;
-        let save = render(&mut p, None, "Save").unwrap();
+        let save = render(&mut p, None, "Save profile").unwrap();
         assert!(save.y < 140.);
-        render(&mut p, Some(save), "Save");
+        render(&mut p, Some(save), "Save profile");
         assert_eq!(p.app.saved.profiles[1].state.screen_brightness, 49);
         assert_eq!(p.app.cfg, p.app.saved);
     }

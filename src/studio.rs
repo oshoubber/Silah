@@ -781,14 +781,22 @@ impl Studio {
         s: &Snapshot,
         armed: bool,
         status: &mut String,
-    ) -> (bool, (u8, u8)) {
+    ) -> (bool, (u8, u8), Rect) {
         let mut send = false;
         let mut jog = (0, 0);
         let r = row(ui, ui.available_height().max(460.));
         let top = r.with_max_y(r.top() + 96.);
         pane(ui, top, 17., 0.72);
         let inner = top.shrink2(vec2(22., 14.));
-        let mut power = split(ui, inner.with_max_x(inner.left() + 151.), "power");
+        let gap = (inner.width() * 0.028).clamp(18., 40.);
+        let power_rect = inner.with_max_x(inner.left() + 106.);
+        let preset_left = power_rect.right() + gap;
+        let preset_rect = inner
+            .with_min_x(preset_left)
+            .with_max_x(preset_left + (inner.width() * 0.28).clamp(226., 350.));
+        let position_rect =
+            inner.with_min_x(inner.right() - (inner.width() * 0.22).clamp(207., 255.));
+        let mut power = split(ui, power_rect, "power");
         section(&mut power, "OLED display");
         power.add_space(4.);
         let on = state.display_enabled;
@@ -799,9 +807,12 @@ impl Studio {
         );
         let mut light = split(
             ui,
-            Rect::from_min_max(inner.min + vec2(168., 0.), inner.max - vec2(302., 0.)),
+            inner
+                .with_min_x(preset_rect.right() + gap)
+                .with_max_x(position_rect.left() - gap),
             "brightness",
         );
+        light.spacing_mut().interact_size.y = 20.;
         slider(
             &mut light,
             "Brightness",
@@ -810,10 +821,11 @@ impl Studio {
             1.,
             "%",
         );
-        let mut position = split(ui, inner.with_min_x(inner.right() - 259.), "position");
+        let mut position = split(ui, position_rect, "position");
         section(&mut position, "Screen position");
         position.horizontal(|ui| {
             if armed {
+                let width = (ui.available_width() - 3. * ui.spacing().item_spacing.x - 2.) / 4.;
                 for (i, (name, m, d)) in [
                     ("Rotate left", 1, 2),
                     ("Rotate right", 1, 1),
@@ -823,7 +835,8 @@ impl Studio {
                 .into_iter()
                 .enumerate()
                 {
-                    let (r, res) = ui.allocate_exact_size(vec2(55., 34.), Sense::click_and_drag());
+                    let (r, res) =
+                        ui.allocate_exact_size(vec2(width, 34.), Sense::click_and_drag());
                     res.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
                     highlight(ui, &res, res.is_pointer_button_down_on(), 8);
                     icon(
@@ -1082,7 +1095,7 @@ impl Studio {
         if !dragging {
             self.last_drag = false;
         }
-        (send, jog)
+        (send, jog, preset_rect)
     }
 }
 

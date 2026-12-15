@@ -186,7 +186,32 @@ pub fn apply_button(ui: &mut Ui, enabled: bool) -> Response {
     })
 }
 pub fn save_button(ui: &mut Ui, enabled: bool) -> Response {
-    labeled_action(ui, enabled, "Save", |p, at, color| icon(p, at, 22, color))
+    labeled_action(ui, enabled, "Save profile", |p, at, color| {
+        icon(p, at, 22, color)
+    })
+}
+pub fn preset_save_button(ui: &mut Ui, enabled: bool) -> Response {
+    let backing = ui.painter().add(Shape::Noop);
+    let res = ui.add_enabled(
+        enabled,
+        Button::new("")
+            .min_size(vec2(38., 34.))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE),
+    );
+    res.widget_info(|| WidgetInfo::labeled(Role::Button, res.enabled(), "Save preset"));
+    let on = action_surface(ui, &res, "Save preset", true, backing);
+    icon(
+        ui.painter(),
+        res.rect.center(),
+        22,
+        DIM.gamma_multiply(0.68).lerp_to_gamma(BLUE, on),
+    );
+    if res.enabled() {
+        res.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        res
+    }
 }
 fn labeled_action(
     ui: &mut Ui,
@@ -195,10 +220,11 @@ fn labeled_action(
     glyph: impl FnOnce(&Painter, Pos2, Color32),
 ) -> Response {
     let backing = ui.painter().add(Shape::Noop);
+    let label = ui.painter().layout_no_wrap(name.into(), bold(14.), TEXT);
     let res = ui.add_enabled(
         enabled,
         Button::new("")
-            .min_size(vec2(104., 35.))
+            .min_size(vec2((label.size().x + 56.).max(104.), 35.))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE),
     );
@@ -206,10 +232,9 @@ fn labeled_action(
     let on = action_surface(ui, &res, name, true, backing);
     let color = DIM.gamma_multiply(0.68).lerp_to_gamma(BLUE, on);
     let center = res.rect.center();
-    let label = ui.painter().layout_no_wrap(name.into(), bold(14.), color);
     let left = center.x - (label.size().x + 24.) * 0.5;
     glyph(ui.painter(), pos2(left + 8., center.y), color);
-    ui.painter().galley(
+    ui.painter().galley_with_override_text_color(
         pos2(left + 24., center.y - label.size().y * 0.5),
         label,
         color,

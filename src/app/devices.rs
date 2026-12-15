@@ -81,7 +81,7 @@ fn speed_heading(ui: &mut Ui, id: &str, draft: &State, live: &State, enabled: bo
             } else if draft.output(id).mode == 2 {
                 "Apply this output and the shared curve to all outputs using it."
             } else {
-                "Use this speed now. Save keeps it in your profile."
+                "Use this speed now. Save profile keeps it for future sessions."
             };
             let pending = !draft.same_speed(live, id);
             clicked = apply_button(ui, enabled && pending)
