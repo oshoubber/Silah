@@ -448,6 +448,10 @@ impl App {
                 .clone_from(&next.state.display_preset_id);
             display_only
                 .state
+                .display_preset_history
+                .clone_from(&next.state.display_preset_history);
+            display_only
+                .state
                 .custom_display
                 .clone_from(&next.state.custom_display);
             display_only.state.display_composition = next.state.display_composition.clone();

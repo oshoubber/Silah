@@ -128,16 +128,23 @@ impl App {
     fn edit_preset(&mut self, ui: &mut Ui, edit: Edit, selected: Option<usize>) {
         let mut cancel = false;
         if matches!(edit, Edit::Delete) {
-            let Some(i) = selected else {
+            if selected.is_none() {
                 ui.close();
                 return;
-            };
+            }
             section(ui, "Delete this preset?");
-            sub(ui, "Profiles using it will keep their layouts.");
+            if let Some(previous) = self.cfg.previous_preset() {
+                sub(
+                    ui,
+                    format!("The canvas will return to “{}”.", previous.name),
+                );
+            } else {
+                sub(ui, "The current layout will stay on the canvas.");
+            }
             ui.horizontal(|ui| {
                 if button(ui, "Delete preset").clicked() {
-                    self.cfg.display_presets.remove(i);
-                    self.cfg.normalize_presets();
+                    self.cfg.delete_selected_preset();
+                    self.studio.reset();
                     ui.close();
                 }
                 cancel = button(ui, "Cancel").clicked();
@@ -199,6 +206,66 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_new_preset_returns_to_black_holes_after_reload() {
+        let mut app = App::new(true, None);
+        let ctx = Context::default();
+        let original = app.cfg.state.display_composition.clone();
+        app.cfg.create_preset("Black Holes".into());
+        app.save_changes(&ctx);
+        app.cfg.state.display_composition.layers[0].text = "New design".into();
+        app.cfg.create_preset("Experiment".into());
+        app.save_changes(&ctx);
+        let dir = std::env::temp_dir().join(format!("silah-delete-preset-{}", std::process::id()));
+        save(&dir, &app.saved).unwrap();
+        let (mut cfg, warning) = load(&dir);
+        std::fs::remove_file(dir.join("rust.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(warning.is_empty());
+        assert_eq!(cfg.previous_preset().unwrap().name, "Black Holes");
+        cfg.delete_selected_preset();
+        assert_eq!(cfg.selected_preset(), Some(0));
+        assert_eq!(cfg.display_presets[0].name, "Black Holes");
+        assert_eq!(cfg.state.display_composition, original);
+        assert_eq!(
+            cfg.profiles[0].state.display_composition.layers[0].text,
+            "New design"
+        );
+        assert!(cfg.state.display_preset_history.is_empty());
+        cfg.delete_selected_preset();
+        assert_eq!(cfg.selected_preset(), None);
+        assert_eq!(cfg.state.display_composition, original);
+    }
+
+    #[test]
+    fn deletion_follows_recent_selections_even_after_edits_or_renames() {
+        let mut app = App::new(true, None);
+        let ctx = Context::default();
+        app.cfg.create_preset("First".into());
+        app.cfg.create_preset("Second".into());
+        app.cfg.create_preset("Third".into());
+        app.cfg.select_preset(0);
+        app.cfg.state.display_composition.layers.clear();
+        app.save_changes(&ctx);
+        app.cfg.create_preset("Fourth".into());
+        app.cfg.display_presets[0].name = "Renamed".into();
+        assert!(app.commit(&ctx, &app.cfg.clone(), Commit::Display));
+        assert_eq!(app.saved.previous_preset().unwrap().name, "Renamed");
+        app.cfg.delete_selected_preset();
+        assert_eq!(app.cfg.selected_preset(), Some(0));
+        assert!(!app.cfg.state.display_composition.layers.is_empty());
+        app.cfg.delete_selected_preset();
+        assert_eq!(
+            app.cfg.display_presets[app.cfg.selected_preset().unwrap()].name,
+            "Third"
+        );
+        app.cfg.delete_selected_preset();
+        assert_eq!(
+            app.cfg.display_presets[app.cfg.selected_preset().unwrap()].name,
+            "Second"
+        );
+    }
 
     #[test]
     fn preset_choice_round_trips_per_profile_and_keeps_custom_work() {
@@ -338,9 +405,13 @@ mod tests {
         assert!(render(None, "", "Day").is_some());
         render(Some(anchor), "", "");
         assert!(render(None, "", "Custom").is_none());
-        assert!(render(None, "", "Delete").is_some());
-        assert_eq!(app.cfg.display_presets.len(), 2);
+        let delete = render(None, "", "Delete").unwrap();
+        render(Some(delete), "", "");
+        let confirm = render(None, "", "Delete preset").unwrap();
+        render(Some(confirm), "", "");
+        assert!(render(None, "", "Night").is_some());
+        assert_eq!(app.cfg.display_presets.len(), 1);
         assert_eq!(app.cfg.selected_preset(), Some(0));
-        assert!(!app.cfg.state.display_composition.layers.is_empty());
+        assert!(app.cfg.state.display_composition.layers.is_empty());
     }
 }

@@ -69,7 +69,8 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 ## Display studio
 
 - Open **Preset → Save as preset** to name a layout. Choose a preset to switch the canvas, then click **Save** to remember the choice with the current profile. All profiles share the list. Brightness and display power stay with each profile.
-- Only named presets appear in the list. Editing a layout leaves the original preset intact. If you switch away from an unnamed edit, use **Undo** on the canvas to recover it. Deleting a preset keeps the layout in any profile that used it. Keep linked media files in place.
+- Deleting the selected preset restores the last preset you used in this profile that still exists. If none remains in your history, the canvas keeps its layout. Other profiles keep their saved layouts.
+- Editing a layout leaves the original preset intact. If you switch away from an unnamed edit, use **Undo** on the canvas to recover it. Keep linked media files in place.
 - Drop media onto the canvas or choose **Add layer**. Drag layers to move them or use the lower-right handle to resize them. Drag rows in **Layers** to change the stacking order.
 - For text, clocks and live readings, open **Typeface** to search installed Windows font families. Use ↑ and ↓ to preview each font on the selected layer. Click or press Enter to keep it, or Escape to cancel. Reopen the list after installing a font.
 - Ctrl-click to select multiple layers. Click a grouped item once for the group, then again for the individual member. Click a group heading to select it and collapse or expand its layers. Drag the heading or use the up and down arrows to move the whole group. Folding a group leaves the OLED unchanged.

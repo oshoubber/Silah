@@ -142,6 +142,8 @@ pub struct State {
     pub display_enabled: bool,
     pub display_composition: Scene,
     pub display_preset_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub display_preset_history: Vec<String>,
     // One recovery step for unnamed work, never an entry in the preset library.
     pub custom_display: Option<Scene>,
     pub curve: Vec<Point>,
@@ -163,6 +165,7 @@ impl Default for State {
             display_enabled: true,
             display_composition: Scene::default(),
             display_preset_id: None,
+            display_preset_history: Vec::new(),
             custom_display: None,
             curve: balanced(),
             poll_interval_ms: 2000,
@@ -486,6 +489,22 @@ impl Scene {
         }
     }
 }
+impl State {
+    // Store each previous selection once, in visit order. Editing a layer can
+    // detach the canvas before Save as preset, so remember its source then too.
+    fn change_preset(&mut self, next: Option<String>) {
+        if self.display_preset_id == next {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.display_preset_id, next);
+        self.display_preset_history.retain(|id| {
+            Some(id) != previous.as_ref() && Some(id) != self.display_preset_id.as_ref()
+        });
+        if let Some(id) = previous {
+            self.display_preset_history.push(id);
+        }
+    }
+}
 impl Settings {
     // Presets are snapshots shared across profiles. Edits on the canvas
     // become a custom layout without changing any other profile.
@@ -509,9 +528,39 @@ impl Settings {
                     .iter()
                     .any(|p| p.id == *id && p.scene == s.display_composition)
             {
-                s.display_preset_id = None;
+                s.change_preset(None);
             }
+            s.display_preset_history
+                .retain(|id| self.display_presets.iter().any(|p| &p.id == id));
         }
+    }
+
+    pub fn previous_preset(&self) -> Option<&DisplayPreset> {
+        let saved = self
+            .profiles
+            .iter()
+            .find(|p| Some(&p.id) == self.active_profile_id.as_ref())
+            .and_then(|p| p.state.display_preset_id.as_ref());
+        self.state
+            .display_preset_history
+            .iter()
+            .rev()
+            .chain(saved)
+            .filter(|id| Some(*id) != self.state.display_preset_id.as_ref())
+            .find_map(|id| self.display_presets.iter().find(|p| &p.id == id))
+    }
+
+    pub fn delete_selected_preset(&mut self) {
+        let Some(index) = self.selected_preset() else {
+            return;
+        };
+        // Restore only the open canvas. Other profiles keep their saved layouts.
+        if let Some(previous) = self.previous_preset().cloned() {
+            self.state.change_preset(Some(previous.id));
+            self.state.display_composition = previous.scene;
+        }
+        self.display_presets.remove(index);
+        self.normalize_presets();
     }
 
     pub fn select_preset(&mut self, index: usize) {
@@ -524,7 +573,7 @@ impl Settings {
                 state.custom_display = Some(previous);
             }
         }
-        state.display_preset_id = Some(preset.id.clone());
+        state.change_preset(Some(preset.id.clone()));
     }
 
     pub fn create_preset(&mut self, name: String) {
@@ -533,7 +582,7 @@ impl Settings {
             .unwrap_or_default()
             .as_nanos();
         let id = format!("{stamp:x}");
-        self.state.display_preset_id = Some(id.clone());
+        self.state.change_preset(Some(id.clone()));
         self.display_presets.push(DisplayPreset {
             id,
             name,
