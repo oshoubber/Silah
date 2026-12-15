@@ -19,7 +19,7 @@ impl App {
     pub(super) fn preset_picker(&mut self, ui: &mut Ui) {
         let id = ui.scope_id().with("display-presets");
         let selected = self.cfg.selected_preset();
-        let name = selected.map_or("Custom", |i| self.cfg.display_presets[i].name.as_str());
+        let name = selected.map_or("Choose…", |i| self.cfg.display_presets[i].name.as_str());
         let r = Rect::from_min_size(pos2(234., 90.), vec2(202., 34.));
         let anchor = hit(ui, r, id, &format!("Display preset, {name}"), false);
         if anchor.clicked() {
@@ -71,9 +71,10 @@ impl App {
                         .max_height(220.)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            let mut option = |index, title: &str| {
+                            for (index, preset) in self.cfg.display_presets.iter().enumerate() {
+                                let title = &preset.name;
                                 let r = row(ui, 31.);
-                                let active = selected == index;
+                                let active = selected == Some(index);
                                 let res = hit(ui, r, ("preset", index), title, active);
                                 highlight(ui, &res, active, 8);
                                 text(
@@ -87,16 +88,10 @@ impl App {
                                 if res.clicked() {
                                     picked = Some(index);
                                 }
-                            };
-                            if self.cfg.state.custom_display.is_some() && selected.is_some() {
-                                option(None, "Custom");
-                            }
-                            for (i, preset) in self.cfg.display_presets.iter().enumerate() {
-                                option(Some(i), &preset.name);
                             }
                         });
                     if let Some(choice) = picked {
-                        if choice != selected {
+                        if Some(choice) != selected {
                             self.cfg.select_preset(choice);
                             self.studio.reset();
                         }
@@ -138,7 +133,7 @@ impl App {
                 return;
             };
             section(ui, "Delete this preset?");
-            sub(ui, "Profiles using it will keep their layouts as Custom.");
+            sub(ui, "Profiles using it will keep their layouts.");
             ui.horizontal(|ui| {
                 if button(ui, "Delete preset").clicked() {
                     self.cfg.display_presets.remove(i);
@@ -168,10 +163,9 @@ impl App {
             }
             let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let name = self.presets.name.trim();
-            let duplicate = name.eq_ignore_ascii_case("Custom")
-                || self.cfg.display_presets.iter().enumerate().any(|(i, p)| {
-                    (!rename || Some(i) != selected) && p.name.to_lowercase() == name.to_lowercase()
-                });
+            let duplicate = self.cfg.display_presets.iter().enumerate().any(|(i, p)| {
+                (!rename || Some(i) != selected) && p.name.to_lowercase() == name.to_lowercase()
+            });
             if duplicate {
                 sub(ui, "Choose a different name.");
             }
@@ -220,10 +214,26 @@ mod tests {
         app.switch_profile(&ctx, 1);
         app.cfg.state.display_composition.layers[0].text = "Night".into();
         let custom = app.cfg.state.display_composition.clone();
-        app.cfg.select_preset(Some(0));
+        app.cfg.select_preset(0);
         assert_eq!(app.cfg.state.screen_brightness, 18);
         assert_eq!(app.cfg.state.display_composition, original);
-        app.cfg.select_preset(None);
+        let mut out = ctx.run_ui(
+            RawInput {
+                events: vec![Event::Key {
+                    key: Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                app.studio
+                    .ui(ui, &mut app.cfg.state, &app.data, true, &mut String::new());
+            },
+        );
+        out.textures_delta.clear();
         assert_eq!(app.cfg.state.display_composition, custom);
         app.cfg.create_preset("Night".into());
         app.save_changes(&ctx);
@@ -240,7 +250,7 @@ mod tests {
         assert_eq!(app.cfg.selected_preset(), Some(0));
         assert_eq!(app.cfg.state.display_composition, original);
         app.cfg.display_presets[0].name = "Day".into();
-        app.cfg.select_preset(Some(1));
+        app.cfg.select_preset(1);
         app.restore();
         assert_eq!(app.cfg.selected_preset(), Some(0));
         app.switch_profile(&ctx, 1);
@@ -278,6 +288,7 @@ mod tests {
         theme(&ctx);
         app.tab = 3;
         app.cfg.create_preset("Day".into());
+        app.cfg.state.custom_display = Some(app.cfg.state.display_composition.clone());
         app.cfg.state.display_composition.layers.clear();
         let mut render = |click: Option<Pos2>, input: &str, label: &str| {
             let mut events = vec![];
@@ -313,6 +324,7 @@ mod tests {
         };
         let anchor = render(None, "", "Preset").unwrap();
         render(Some(anchor), "", "");
+        assert!(render(None, "", "Custom").is_none());
         let add = render(None, "", "+  Save as preset").unwrap();
         render(Some(add), "", "");
         render(None, "", "");
@@ -323,6 +335,10 @@ mod tests {
         render(Some(anchor), "", "");
         let day = render(None, "", "Day").unwrap();
         render(Some(day), "", "");
+        assert!(render(None, "", "Day").is_some());
+        render(Some(anchor), "", "");
+        assert!(render(None, "", "Custom").is_none());
+        assert!(render(None, "", "Delete").is_some());
         assert_eq!(app.cfg.display_presets.len(), 2);
         assert_eq!(app.cfg.selected_preset(), Some(0));
         assert!(!app.cfg.state.display_composition.layers.is_empty());

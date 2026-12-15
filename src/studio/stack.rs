@@ -34,7 +34,7 @@ fn expanded_scrollbar_clears_group_and_layer_rows() {
             let mut out = ctx.run_ui(input, |ui| {
                 bar = ui.spacing().scroll.bar_width;
                 let mut stack = split(ui, bounds, "stack");
-                studio.stack(&mut stack, &mut scene);
+                studio.stack(&mut stack, &mut scene, bounds.expand(14.));
             });
             out.textures_delta.clear();
             if frame < 2 {
@@ -227,14 +227,19 @@ impl Studio {
         header.on_hover_text(format!("{action} {name}  ·  Drag to reorder"))
     }
 
-    pub(super) fn stack(&mut self, ui: &mut Ui, scene: &mut Scene) -> [Option<usize>; 2] {
+    pub(super) fn stack(
+        &mut self,
+        ui: &mut Ui,
+        scene: &mut Scene,
+        panel: Rect,
+    ) -> [Option<usize>; 2] {
         let list = blocks(&scene.layers);
         let mut dropped = None;
         let mut group_focus = false;
         // Keep the full hover width and a gap outside the layer hit targets.
         let scroll = &mut ui.spacing_mut().scroll;
         scroll.floating_allocated_width = scroll.bar_width + 7.;
-        ScrollArea::vertical()
+        let rows = ScrollArea::vertical()
             .id_salt("layers")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -363,6 +368,7 @@ impl Studio {
                     sub(ui, "Add media, text or a live reading to begin.");
                 }
             });
+        crate::glass::scroll_edges(ui, panel, &rows);
         let slots = neighbors(&list, &self.selection);
         let target = if let Some((src, slot)) = dropped {
             self.selection = src.0.clone();

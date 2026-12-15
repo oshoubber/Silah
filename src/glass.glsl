@@ -31,6 +31,11 @@ void main(){
     float sd=length(max(d,0.))+min(max(d.x,d.y),0.)-radius;
     float aa=sd*windowSize.z;
     float alpha=(1.-smoothstep(-.7,.7,aa))*style.z;
+    if(style.w!=0.) {
+        // The signed span points inward from the scrolling edge, in UI points.
+        float y=(windowSize.y-gl_FragCoord.y)/windowSize.z;
+        alpha*=1.-smoothstep(0.,1.,(y-windowSize.w)/style.w);
+    }
     if(alpha<=.0)discard;
     vec2 uv=gl_FragCoord.xy/windowSize.xy;
     vec3 c;

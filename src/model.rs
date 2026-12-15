@@ -142,6 +142,7 @@ pub struct State {
     pub display_enabled: bool,
     pub display_composition: Scene,
     pub display_preset_id: Option<String>,
+    // One recovery step for unnamed work, never an entry in the preset library.
     pub custom_display: Option<Scene>,
     pub curve: Vec<Point>,
     pub poll_interval_ms: u64,
@@ -499,6 +500,9 @@ impl Settings {
         for s in
             std::iter::once(&mut self.state).chain(self.profiles.iter_mut().map(|p| &mut p.state))
         {
+            if s.custom_display.as_ref() == Some(&s.display_composition) {
+                s.custom_display = None;
+            }
             if let Some(id) = &s.display_preset_id
                 && !self
                     .display_presets
@@ -510,20 +514,17 @@ impl Settings {
         }
     }
 
-    pub fn select_preset(&mut self, index: Option<usize>) {
+    pub fn select_preset(&mut self, index: usize) {
         let custom = self.selected_preset().is_none();
         let state = &mut self.state;
-        if let Some(i) = index {
-            let preset = &self.display_presets[i];
+        let preset = &self.display_presets[index];
+        if state.display_composition != preset.scene {
             let previous = std::mem::replace(&mut state.display_composition, preset.scene.clone());
             if custom {
                 state.custom_display = Some(previous);
             }
-            state.display_preset_id = Some(preset.id.clone());
-        } else if let Some(scene) = state.custom_display.take() {
-            state.display_preset_id = None;
-            state.display_composition = scene;
         }
+        state.display_preset_id = Some(preset.id.clone());
     }
 
     pub fn create_preset(&mut self, name: String) {

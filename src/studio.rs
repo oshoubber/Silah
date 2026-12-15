@@ -848,13 +848,15 @@ impl Studio {
         let area = r.with_min_y(top.bottom() + 16.);
         let left = (area.width() * 0.213).clamp(212., 310.);
         let right = (area.width() * 0.242).clamp(239., 340.);
-        let mut layers = panel(ui, area.with_max_x(area.left() + left), 14., "layers");
+        let layer_panel = area.with_max_x(area.left() + left);
+        let mut layers = panel(ui, layer_panel, 14., "layers");
         let mid = Rect::from_min_max(
             area.min + vec2(left + 15., 0.),
             area.max - vec2(right + 15., 0.),
         );
         let mut canvas = panel(ui, mid, 17., "oled");
-        let mut inspector = panel(ui, area.with_min_x(area.right() - right), 16., "inspector");
+        let inspector_panel = area.with_min_x(area.right() - right);
+        let mut inspector = panel(ui, inspector_panel, 16., "inspector");
         let mut undo = false;
         let mut redo = false;
         canvas.horizontal(|ui| {
@@ -863,16 +865,20 @@ impl Studio {
                 redo = enabled_button(ui, "Redo", !self.redo.is_empty())
                     .on_hover_text("Ctrl+Y")
                     .clicked();
-                undo = enabled_button(ui, "Undo", !self.undo.is_empty())
-                    .on_hover_text("Ctrl+Z")
-                    .clicked();
+                undo = enabled_button(
+                    ui,
+                    "Undo",
+                    !self.undo.is_empty() || state.custom_display.is_some(),
+                )
+                .on_hover_text("Ctrl+Z")
+                .clicked();
             });
         });
         if !ui.ctx().memory(|m| m.focused().is_some()) {
             undo |= ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
             redo |= ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Y));
         }
-        if undo && let Some(prev) = self.undo.pop_back() {
+        if undo && let Some(prev) = self.undo.pop_back().or_else(|| state.custom_display.take()) {
             self.last_zoom = None;
             self.redo.push(std::mem::replace(scene, prev));
             self.selection.clear();
@@ -920,7 +926,7 @@ impl Studio {
         sub(&mut layers, "Drag to reorder   ·   Ctrl to select");
         let list = layers.available_rect_before_wrap();
         let mut stack = split(&mut layers, list.with_max_y(list.bottom() - 48.), "stack");
-        let slots = self.stack(&mut stack, scene);
+        let slots = self.stack(&mut stack, scene, layer_panel);
         let mut tools = split(&mut layers, list.with_min_y(list.bottom() - 39.), "tools");
         let selected = !self.selection.is_empty();
         let mut delete = selected
@@ -1046,13 +1052,14 @@ impl Studio {
         }) {
             self.single_side = None;
         }
-        ScrollArea::vertical()
+        let props = ScrollArea::vertical()
             .id_salt(("props", self.selection.first().copied()))
             .auto_shrink([false, false])
             .show(&mut inspector, |ui| {
                 ui.set_width(ui.available_width());
                 self.inspector(ui, scene);
             });
+        crate::glass::scroll_edges(&inspector, inspector_panel, &props);
         let dragging = ui.input(|i| i.pointer.any_down());
         if before != *scene {
             // One continuous turn of the wheel should take one Undo.

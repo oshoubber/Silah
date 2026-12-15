@@ -140,11 +140,57 @@ pub fn time(ui: &Ui) -> f32 {
     elapsed(ui) as f32
 }
 pub fn pane(ui: &Ui, r: Rect, radius: f32, depth: f32) {
+    paint_pane(ui, r, radius, depth, None);
+}
+
+// Repaint only the two narrow strips with the panel's own glass. The
+// underlying animation stays aligned and the scrollbar stays fully visible.
+pub fn scroll_edges(ui: &Ui, panel: Rect, scroll: &scroll_area::ScrollAreaOutput<()>) {
+    let view = scroll.inner_rect;
+    let overflow = (scroll.content_size.y - view.height()).max(0.);
+    let offset = scroll.state.clamped_offset().y.clamp(0., overflow);
+    for (edge, direction, remaining) in [
+        (view.top(), 1., offset),
+        (view.bottom(), -1., overflow - offset),
+    ] {
+        if remaining <= 0.5 {
+            continue;
+        }
+        let span = remaining.min(24.).min(view.height() * 0.33);
+        let other = edge + direction * span;
+        let strip = Rect::from_two_pos(pos2(view.left(), edge), pos2(view.right(), other));
+        paint_pane(ui, panel, 18., 0.69, Some((strip, edge, direction * span)));
+    }
+}
+
+fn paint_pane(ui: &Ui, r: Rect, radius: f32, depth: f32, fade: Option<(Rect, f32, f32)>) {
     if !ui.is_rect_visible(r) {
         return;
     }
+    let (p, edge, span) = if let Some((strip, edge, span)) = fade {
+        (
+            ui.painter().with_clip_rect(strip.intersect(ui.clip_rect())),
+            edge,
+            span,
+        )
+    } else {
+        (ui.painter().clone(), 0., 0.)
+    };
     let Some(g) = ui.data(|d| d.get_temp::<Arc<Glass>>(Id::unique("glass"))) else {
-        let p = ui.painter();
+        if let Some((strip, _, _)) = fade {
+            let mut mesh = Mesh::default();
+            for (y, color) in [
+                (edge, crate::theme::CARD),
+                (edge + span, Color32::TRANSPARENT),
+            ] {
+                mesh.colored_vertex(pos2(strip.left(), y), color);
+                mesh.colored_vertex(pos2(strip.right(), y), color);
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(1, 2, 3);
+            p.add(mesh);
+            return;
+        }
         p.rect_filled(
             r,
             radius,
@@ -161,7 +207,7 @@ pub fn pane(ui: &Ui, r: Rect, radius: f32, depth: f32) {
     };
     let seconds = lagoon::phase(elapsed(ui));
     let opacity = ui.opacity();
-    ui.painter().add(PaintCallback {
+    p.add(PaintCallback {
         rect: r,
         callback: Arc::new(CallbackFn::new(move |info, painter| {
             let gl = painter.gl();
@@ -179,7 +225,7 @@ pub fn pane(ui: &Ui, r: Rect, radius: f32, depth: f32) {
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(g.sim.texture()));
                 gl.use_program(Some(g.program));
-                gl.uniform_4_f32(g.window.as_ref(), w, h, px, 0.);
+                gl.uniform_4_f32(g.window.as_ref(), w, h, px, edge);
                 gl.uniform_4_f32(
                     g.pane.as_ref(),
                     v.left_px as f32,
@@ -187,7 +233,7 @@ pub fn pane(ui: &Ui, r: Rect, radius: f32, depth: f32) {
                     v.width_px as f32,
                     v.height_px as f32,
                 );
-                gl.uniform_4_f32(g.style.as_ref(), radius, depth, opacity, 0.);
+                gl.uniform_4_f32(g.style.as_ref(), radius, depth, opacity, span);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
             }
         })),
@@ -197,6 +243,48 @@ pub fn pane(ui: &Ui, r: Rect, radius: f32, depth: f32) {
 #[cfg(test)]
 mod clock_tests {
     use super::*;
+    #[test]
+    fn fades_only_cover_edges_with_hidden_rows() {
+        for (height, offset, top, bottom) in [
+            (80., 0., false, false),
+            (400., 0., false, true),
+            (400., 100., true, true),
+            (400., 300., true, false),
+        ] {
+            let ctx = Context::default();
+            let mut edges = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                    let rect = Rect::from_min_size(pos2(20., 20.), vec2(200., 100.));
+                    let mut list = crate::theme::split(ui, rect, "list");
+                    let scroll = ScrollArea::vertical()
+                        .vertical_scroll_offset(offset)
+                        .auto_shrink([false, false])
+                        .show(&mut list, |ui| {
+                            ui.allocate_space(vec2(80., height));
+                        });
+                    scroll_edges(&list, rect.expand(14.), &scroll);
+                });
+                out.textures_delta.clear();
+                edges = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Mesh(m)
+                            if m.vertices.len() == 4
+                                && m.vertices[0].color == crate::theme::CARD =>
+                        {
+                            assert_eq!(m.vertices[2].color, Color32::TRANSPARENT);
+                            Some(m.vertices[0].pos.y)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
+            assert_eq!(edges.contains(&20.), top);
+            assert_eq!(edges.contains(&120.), bottom);
+        }
+    }
     #[test]
     fn foreground_flow_never_times_out_and_skips_time_in_tray() {
         for hz in [60, 120, 144, 165, 240, 360] {
