@@ -1,5 +1,5 @@
 use crate::{
-    pawn::{Cpu, Dll, Pawn, valid, with_bus},
+    pawn::{Cpu, Dll, valid},
     sensor_wire,
 };
 use std::{
@@ -24,19 +24,57 @@ use windows_sys::{
 
 pub mod board;
 
-// The sensor exposes one read-only value. A pulse requests fresh data but
-// carries no payload, paths, bus addresses, driver commands or settings.
-fn read_service() -> Option<Option<f32>> {
+// Demand events carry no payload, paths, bus addresses, commands or settings.
+fn signal(name: *const u16) -> bool {
     unsafe {
-        let wake = OpenEventW(EVENT_MODIFY_STATE, 0, sensor_wire::WAKE);
+        let wake = OpenEventW(EVENT_MODIFY_STATE, 0, name);
         if wake.is_null() {
-            return None;
+            return false;
         }
         let signaled = SetEvent(wake);
         CloseHandle(wake);
-        if signaled == 0 {
+        signaled != 0
+    }
+}
+pub fn supports_fan_samples() -> bool {
+    unsafe {
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, sensor_wire::FAN_WAKE);
+        if event.is_null() {
+            return false;
+        }
+        CloseHandle(event);
+        true
+    }
+}
+
+pub fn fan_sample() -> Option<sensor_wire::FanSample> {
+    if !signal(sensor_wire::FAN_WAKE) || !signal(sensor_wire::WAKE) {
+        return None;
+    }
+    let mut buf = [0u8; sensor_wire::FAN_BYTES];
+    let mut len = buf.len() as u32;
+    unsafe {
+        let result = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            sensor_wire::KEY,
+            sensor_wire::FAN_VALUE,
+            RRF_RT_REG_BINARY | RRF_SUBKEY_WOW6464KEY,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        );
+        if result != ERROR_SUCCESS || len as usize != buf.len() {
             return None;
         }
+        sensor_wire::FanSample::decode(&buf, GetTickCount64())
+    }
+}
+
+fn read_service() -> Option<Option<f32>> {
+    if !signal(sensor_wire::WAKE) {
+        return None;
+    }
+    unsafe {
         let mut sample = 0u64;
         let mut len = 8;
         let status = RegGetValueW(

@@ -77,7 +77,7 @@ impl Controller {
                             }
                         } else if !blocked {
                             let before = readings.lights.clone();
-                            cooling.poll(&mut readings, s.motherboard_headers, &notice);
+                            cooling.poll(&mut readings, &s, &notice);
                             if before != readings.lights {
                                 initial = true;
                             }
@@ -132,6 +132,7 @@ impl Controller {
                             observe = enabled;
                         }
                         Ok(Cmd::Refresh) => {
+                            cooling.tried_board = cooling.board.is_some();
                             initial = true;
                             poll = Instant::now();
                         }
@@ -154,7 +155,10 @@ impl Controller {
                         Ok(Cmd::Identify(id)) => {
                             if id != PUMP
                                 && cooling.identifying.is_none()
-                                && readings.fans.iter().any(|fan| fan.id == id)
+                                && readings
+                                    .fans
+                                    .iter()
+                                    .any(|fan| !fan.read_only && fan.id == id)
                             {
                                 // Speed up just the selected output, never stop a cooling fan for identification.
                                 if cooling.write(&id, Some(100.)) {
@@ -254,7 +258,7 @@ impl Devices {
         }
         s.telemetry = self.pump.is_some();
     }
-    fn poll(&mut self, s: &mut Snapshot, headers: bool, note: &Notice) {
+    fn poll(&mut self, s: &mut Snapshot, state: &State, note: &Notice) {
         let u = paths(false);
         let h = paths(true);
         s.oled = locate(&u, OLED).is_some();
@@ -266,6 +270,7 @@ impl Devices {
         self.sample_pump(s);
         if s.telemetry {
             s.fans.push(Output {
+                read_only: false,
                 id: PUMP.into(),
                 name: "HydroShift II Pump".into(),
                 rpm: s.pump,
@@ -273,7 +278,7 @@ impl Devices {
             s.lights
                 .push((RING.into(), "HydroShift II OLED Curve".into()));
         }
-        if headers {
+        if state.motherboard_headers {
             if !self.tried_board {
                 self.tried_board = true;
                 self.board = Board::open();
@@ -289,10 +294,21 @@ impl Devices {
             self.board = None;
             self.ramps.retain(|id, _| !id.starts_with("/lpc/"));
         }
-        let receiver = locate(&u, RECEIVER);
-        s.p28_usb_present = receiver.is_some();
+        s.needs_sensor_update = false;
+        if self.board.is_none()
+            && state
+                .fan_aliases
+                .iter()
+                .any(|(k, v)| k.starts_with("/lpc/") && !v.trim().is_empty())
+        {
+            if let Some(sample) = crate::sensors::fan_sample() {
+                crate::sensors::board::add_readings(state, sample, &mut s.fans);
+            } else if s.cpu_source == "Silah CPU Sensor" {
+                s.needs_sensor_update = !crate::sensors::supports_fan_samples();
+            }
+        }
         if self.p28.is_none() {
-            self.p28 = receiver.and_then(|p| Usb::open(p, 64))
+            self.p28 = locate(&u, RECEIVER).and_then(|p| Usb::open(p, 64))
         }
         if let Some(p) = &self.p28 {
             let mut q = [0u8; 64];
@@ -302,6 +318,7 @@ impl Devices {
                 .filter(|v| v.len() >= 42 && v[25] == 63)
             {
                 s.fans.push(Output {
+                    read_only: false,
                     id: P28.into(),
                     name: "P28 fan group".into(),
                     rpm: Some((((v[29] & 15) as u32) << 8) + v[30] as u32),
@@ -322,6 +339,7 @@ impl Devices {
                         s.lights.push((id.clone(), name.clone()))
                     }
                     s.fans.push(Output {
+                        read_only: false,
                         id,
                         name,
                         rpm: (rpm != 0).then_some(rpm),
@@ -362,7 +380,7 @@ impl Devices {
             .keys()
             .filter(|id| {
                 !s.automatic_cooling
-                    || !v.fans.iter().any(|f| f.id == **id)
+                    || !v.fans.iter().any(|f| !f.read_only && f.id == **id)
                     || !s
                         .fan_assignments
                         .get(*id)
@@ -379,7 +397,7 @@ impl Devices {
         if !s.automatic_cooling {
             return;
         }
-        for fan in &v.fans {
+        for fan in v.fans.iter().filter(|fan| !fan.read_only) {
             let id = &fan.id;
             if self.identifying.as_ref().is_some_and(|(k, _)| k == id) {
                 continue;
@@ -438,4 +456,42 @@ impl Drop for Devices {
             self.write(&id, None);
         }
     }
+}
+#[test]
+fn monitored_fans_cannot_reactivate_saved_duties() {
+    let mut state = State {
+        automatic_cooling: true,
+        ..Default::default()
+    };
+    let mut device = Devices::default();
+    let mut snapshot = Snapshot::default();
+    for index in [1, 3] {
+        let id = format!("/lpc/it8696e/0/control/{index}");
+        state.fan_assignments.insert(
+            id.clone(),
+            Fan {
+                mode: 1,
+                static_duty: 25.,
+                ..Default::default()
+            },
+        );
+        state.fan_aliases.insert(id, format!("Group {index}"));
+    }
+    let rpm = [Some(1901), Some(770), None, Some(1075), None, None];
+    let mut add = |chip| {
+        crate::sensors::board::add_readings(
+            &state,
+            crate::sensor_wire::FanSample { chip, rpm },
+            &mut snapshot.fans,
+        )
+    };
+    add(0x8689);
+    add(0x8696);
+    assert_eq!(snapshot.fans.len(), 2);
+    assert!(snapshot.fans.iter().all(|f| f.read_only));
+    assert_eq!(snapshot.fans[0].rpm, Some(770));
+    assert_eq!(snapshot.fans[1].rpm, Some(1075));
+    let fail: Notice = Box::new(|msg| panic!("Unexpected control attempt {msg}"));
+    device.apply(&state, &snapshot, &fail);
+    assert!(device.ramps.is_empty());
 }

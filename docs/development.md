@@ -52,6 +52,7 @@ Compare the output of `Get-FileHash dist/Silah.exe` and `Get-FileHash target/por
 | Argument | Behavior |
 | --- | --- |
 | `--demo` | Opens the interface with simulated data and no device access. |
+| `--probe-fans` | Prints a fresh primary ITE tachometer sample and exits without applying profiles or changing speeds. |
 | `--read-only` | Monitors CPU and GPU temperatures without USB control. |
 | `--probe` | Reports device IDs and sensor availability through redirected output. |
 | `--probe-media first.mp4 second.gif` | Prepares and caches video without sending it to the OLED. |
@@ -62,7 +63,7 @@ The controller, editor and optional NVIDIA temperature reader run as separate pr
 
 The dashboard keeps 40 readings per sensor. While visible, it requests additional samples between control updates. The foreground editor computes one shared 384 × 248 flow texture per refresh. The animation pauses when the editor loses focus, is minimized or Windows animations are disabled.
 
-The optional CPU service publishes a timestamped temperature in a volatile registry value. Silah rejects readings older than 1.8 seconds. The service releases the sensor about 13 seconds after its last request.
+The optional sensor service publishes CPU temperature and, on separate demand, a timestamped read-only tachometer sample in volatile registry values. Only named motherboard headers with live readings appear in the editor when direct control is off. Silah rejects readings older than 1.8 seconds. The service releases the sensor about 13 seconds after its last request.
 
 ## Repository layout
 

@@ -285,10 +285,14 @@ pub fn thumbnail(l: &Layer) -> io::Result<RgbaImage> {
     ))
 }
 
-pub(crate) fn text_mask(layer: &Layer, text: &str) -> io::Result<(image::GrayImage, u32, u32)> {
+pub(crate) fn text_mask(
+    family: &str,
+    size: f32,
+    text: &str,
+) -> io::Result<(image::GrayImage, u32, u32)> {
     use std::ptr::null_mut;
     use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::*};
-    let name: Vec<u16> = layer.font_family.encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
     let text: Vec<u16> = text.encode_utf16().take(4096).collect();
     // Render only the glyph run, not a second full display. The DC owns no borrowed
     // objects after DeleteDC. Copy coverage before disposing of the DIB.
@@ -298,7 +302,7 @@ pub(crate) fn text_mask(layer: &Layer, text: &str) -> io::Result<(image::GrayIma
             return Err(io::Error::last_os_error());
         }
         let font = CreateFontW(
-            -(layer.font_size.clamp(4., 600.) as i32),
+            -(size.clamp(4., 600.) as i32),
             0,
             0,
             0,
@@ -423,7 +427,7 @@ fn render(scene: &Scene, s: &Snapshot, overlay: bool, portrait: bool) -> io::Res
                 if text.is_empty() {
                     continue;
                 }
-                let (mask, ix, iy) = text_mask(l, &text)?;
+                let (mask, ix, iy) = text_mask(&l.font_family, l.font_size, &text)?;
                 let mut draw = |c: [u8; 4], offset: i64| {
                     let run = RgbaImage::from_fn(mask.width(), mask.height(), |a, b| {
                         Rgba([

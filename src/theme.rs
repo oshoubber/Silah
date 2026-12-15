@@ -420,26 +420,94 @@ pub fn slider<T: emath::Numeric>(
         (4., Color32::from_white_alpha(52)),
     );
     p.line_segment([track.left_center(), at], (4., BLUE));
-    let hot = ui.ctx().animate_bool(
+    let hot = motion(
+        ui,
         resp.id.with("drag"),
-        resp.hovered() || resp.dragged() || resp.has_focus(),
+        resp.enabled() && (resp.hovered() || resp.dragged() || resp.has_focus()),
     );
+    let press = motion(ui, resp.id.with("press"), resp.is_pointer_button_down_on());
+    let focus = motion(ui, resp.id.with("focus"), resp.has_focus());
     crate::hardware::glow(
         p,
         at,
-        vec2(18. + hot, 12. + hot),
-        BLUE.gamma_multiply(0.48 + 0.15 * hot),
+        vec2(16. + 3. * hot, 10. + 3. * hot),
+        BLUE.gamma_multiply(0.38 + 0.45 * hot),
     );
-    p.rect_filled(
-        Rect::from_center_size(at, vec2(18. + hot * 3., 12. + hot * 2.)),
-        8,
-        TEXT,
+    // A three-point transition snapped to whole pixels has only a few
+    // poses. Preserve fractional edges through tessellation on every refresh.
+    let size = vec2(18., 12.) + vec2(4., 3.) * hot - vec2(2., 1.5) * press;
+    let tint = TEXT
+        .lerp_to_gamma(Color32::from_rgb(162, 239, 255), hot)
+        .lerp_to_gamma(BLUE, press);
+    p.add(
+        epaint::RectShape::filled(Rect::from_center_size(at, size), 8, tint)
+            .with_round_to_pixels(false),
     );
-    if resp.has_focus() {
-        p.rect_stroke(r, 12, (1., BLUE), StrokeKind::Inside);
+    if focus > 0. {
+        p.rect_stroke(r, 12, (1., BLUE.gamma_multiply(focus)), StrokeKind::Inside);
     }
     resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
 }
+#[test]
+fn slider_thumb_moves_on_subpixel_frames_during_hover_and_release() {
+    for dpi in [1., 1.25, 2.] {
+        let ctx = Context::default();
+        theme(&ctx);
+        ctx.all_styles_mut(|s| s.animation_time = 0.14);
+        let mut value = 100u8;
+        let mut render = |frame: u32, pos: Pos2| {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 160.))),
+                time: Some(frame as f64 / 240.),
+                events: vec![Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpi);
+            let mut out = ctx.run_ui(input, |ui| {
+                CentralPanel::no_frame().show(ui, |ui| {
+                    slider(ui, "Brightness", &mut value, 0..=100, 1., "%");
+                });
+            });
+            out.textures_delta.clear();
+            let thumb = out
+                .shapes
+                .into_iter()
+                .find(|s| {
+                    matches!(&s.shape,
+                        Shape::Rect(r) if r.round_to_pixels==Some(false) && r.rect.width()<=22.1
+                    )
+                })
+                .unwrap();
+            let prim = ctx.tessellate(vec![thumb], out.pixels_per_point);
+            let epaint::Primitive::Mesh(mesh) = &prim[0].primitive else {
+                panic!("thumb missing")
+            };
+            let bounds = mesh.calc_bounds();
+            assert!(prim[0].clip_rect.contains_rect(bounds));
+            bounds
+        };
+        let outside = pos2(10., 150.);
+        let rest = render(0, outside);
+        let mut width = rest.width();
+        for i in 1..=70 {
+            let at = if i <= 35 { rest.center() } else { outside };
+            let next = render(i, at).width();
+            if i <= 33 {
+                assert!(next > width, "stalled on entry frame {i} at {dpi}x");
+            }
+            if (36..=68).contains(&i) {
+                assert!(next < width, "stalled on exit frame {i} at {dpi}x");
+            }
+            width = next;
+        }
+        assert_eq!(rest.width(), width);
+    }
+}
+
 #[test]
 fn slider_halo_is_inside_parent_clip_at_both_limits() {
     for scale in [1., 1.25, 2.] {

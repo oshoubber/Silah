@@ -1,4 +1,4 @@
-//! Shared CPU-only reads and fixed driver entry points. No user-selected modules.
+//! Shared sensor reads and fixed driver entry points. No user-selected modules.
 use std::ptr::{null, null_mut};
 use windows_sys::{
     Win32::{

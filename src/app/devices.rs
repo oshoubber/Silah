@@ -5,29 +5,12 @@ pub(super) fn active(f: &Output) -> bool {
     // A connected hub reports all four physical headers, including empty sockets.
     matches!(f.id.as_str(), PUMP | P28) || f.rpm.is_some_and(|v| v > 0)
 }
-fn p28_notice(s: &State, data: &Snapshot) -> Option<&'static str> {
-    if data.blocked || data.fans.iter().any(|f| f.id == P28) {
-        return None;
-    }
-    if data.p28_usb_present {
-        return Some("P28 receiver not responding");
-    }
-    // A saved header name is a hint for troubleshooting, never a mapping
-    // between a USB output and a motherboard speed setting.
-    let missing_header = data.telemetry
-        && s.fan_aliases.iter().any(|(id, name)| {
-            id.starts_with("/lpc/")
-                && name.to_ascii_lowercase().contains("p28")
-                && !data.fans.iter().any(|f| f.id == *id)
-        });
-    (missing_header || s.fan_assignments.contains_key(P28))
-        .then_some("P28 USB receiver not detected")
-}
 fn visible(s: &Snapshot, lighting: bool, all: bool) -> Vec<Output> {
     if lighting {
         s.lights
             .iter()
             .map(|(id, n)| Output {
+                read_only: false,
                 id: id.clone(),
                 name: n.clone(),
                 rpm: None,
@@ -41,7 +24,10 @@ fn visible(s: &Snapshot, lighting: bool, all: bool) -> Vec<Output> {
             .collect()
     }
 }
-fn fan_mode(f: Fan) -> String {
+fn fan_mode(item: &Output, f: Fan) -> String {
+    if item.read_only {
+        return "Motherboard".into();
+    }
     match f.mode {
         1 => format!("Fixed at {:.0}%", f.static_duty),
         2 => format!(
@@ -96,25 +82,8 @@ impl App {
                 ui.colored_label(DIM, count.to_string());
             });
         });
-        let board = !lighting
-            && s.fan_aliases.iter().any(|(k, name)| {
-                k.starts_with("/lpc/")
-                    && !name.trim().is_empty()
-                    && !self.data.fans.iter().any(|o| o.id == *k)
-            });
-        let p28 = if lighting {
-            None
-        } else {
-            p28_notice(s, &self.data)
-        };
-        let mut settings = false;
         let space = list.available_rect_before_wrap();
-        let bottom = if board || p28.is_some() {
-            space.bottom() - 74.
-        } else {
-            space.bottom()
-        };
-        let mut outputs = split(&mut list, space.with_max_y(bottom), "outputs");
+        let mut outputs = split(&mut list, space, "outputs");
         ScrollArea::vertical()
             .id_salt("connections")
             .auto_shrink([false, false])
@@ -195,7 +164,7 @@ impl App {
                         format!(
                             "{}   ·   {}",
                             item.rpm.map_or("No RPM".into(), |v| format!("{v} RPM")),
-                            fan_mode(s.fan_assignments.get(id).copied().unwrap_or_default())
+                            fan_mode(item, s.fan_assignments.get(id).copied().unwrap_or_default())
                         )
                     };
                     let name_layout = p.layout_no_wrap(name.into(), bold(14.), TEXT);
@@ -221,32 +190,8 @@ impl App {
                     }
                 }
             });
-        if let Some(message) = p28 {
-            let mut note = split(&mut list, space.with_min_y(bottom + 5.), "p28");
-            note.spacing_mut().item_spacing.y = 4.;
-            note.separator();
-            note.label(message);
-            sub(&mut note, "Check receiver USB, then press F5.");
-        } else if board {
-            let mut note = split(&mut list, space.with_min_y(bottom + 5.), "board");
-            note.spacing_mut().item_spacing.y = 4.;
-            note.separator();
-            sub(
-                &mut note,
-                if s.motherboard_headers {
-                    "Saved motherboard fans weren’t detected."
-                } else {
-                    "Motherboard fans need PawnIO access."
-                },
-            );
-            settings = note.link("Motherboard settings").clicked();
-        }
         let selected = items.iter().position(|v| v.id == *current);
         let main = r.with_min_x(r.left() + left + 16.);
-        if settings {
-            self.go(4);
-            return;
-        }
         let Some(i) = selected else {
             let mut empty = panel(ui, main, 28., "empty");
             if idle > 0 {
@@ -292,8 +237,14 @@ impl App {
                 if id == PUMP { 6 } else { 1 },
                 BLUE,
             );
-            let text_width =
-                ui.available_width() - if id != PUMP && self.armed { 329. } else { 225. };
+            let text_width = ui.available_width()
+                - if item.read_only {
+                    106.
+                } else if id != PUMP && self.armed {
+                    329.
+                } else {
+                    225.
+                };
             let editing = self.rename == *id;
             let field = ui.scope_id().with(("fan-name", id));
             if editing {
@@ -329,21 +280,23 @@ impl App {
                     sub(
                         ui,
                         item.rpm.map_or("No speed reading".into(), |v| {
-                            format!("{v} RPM   ·   {}", fan_mode(f))
+                            format!("{v} RPM   ·   {}", fan_mode(item, f))
                         }),
                     );
                 });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                control(ui, &mut s.automatic_cooling, "Fan control")
-                    .on_hover_text("Allow Silah to control all assigned fan and pump speeds.");
-                if id != PUMP
-                    && self.armed
-                    && button(ui, "Identify")
-                        .on_hover_text("Run at full speed for five seconds")
-                        .clicked()
-                {
-                    runtime::request(Request::Control(Cmd::Identify(id.clone())));
+                if !item.read_only {
+                    control(ui, &mut s.automatic_cooling, "Fan control")
+                        .on_hover_text("Allow Silah to control all assigned fan and pump speeds.");
+                    if id != PUMP
+                        && self.armed
+                        && button(ui, "Identify")
+                            .on_hover_text("Run at full speed for five seconds")
+                            .clicked()
+                    {
+                        runtime::request(Request::Control(Cmd::Identify(id.clone())));
+                    }
                 }
                 if button(ui, if editing { "Done" } else { "Rename" }).clicked() {
                     if editing {
@@ -369,6 +322,16 @@ impl App {
             .id_salt(("speed", id));
         scroll.show(&mut body, |ui| {
             ui.set_width(ui.available_width());
+            if item.read_only {
+                fixed_controls(
+                    ui,
+                    (r.height() - 184.).clamp(150., 320.),
+                    item,
+                    &mut f,
+                    self.logo.as_ref().unwrap().id(),
+                );
+                return;
+            }
             if !s.automatic_cooling {
                 ui.colored_label(
                     GOLD,
@@ -633,7 +596,14 @@ fn fixed_controls(ui: &mut Ui, height: f32, item: &Output, f: &mut Fan, logo: Te
         };
         hardware::device(ui, rotor, None, phase, false);
     }
-    if f.mode == 1 {
+    if item.read_only {
+        target.heading(format!("{} RPM", item.rpm.unwrap_or_default()));
+        sub(&mut target, &item.name);
+        sub(
+            &mut target,
+            "Silah is monitoring this header. The motherboard controls its speed.",
+        );
+    } else if f.mode == 1 {
         slider(
             &mut target,
             if item.id == PUMP {
@@ -744,27 +714,6 @@ fn insert_point(points: &mut Vec<Point>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn receiver_status_never_creates_a_fan_from_a_saved_name() {
-        let mut cfg = State::default();
-        let mut s = Snapshot {
-            telemetry: true,
-            ..Default::default()
-        };
-        assert_eq!(p28_notice(&cfg, &s), None);
-        cfg.fan_aliases.insert("/lpc/header".into(), "P28 1".into());
-        assert_eq!(p28_notice(&cfg, &s), Some("P28 USB receiver not detected"));
-        s.p28_usb_present = true;
-        assert_eq!(p28_notice(&cfg, &s), Some("P28 receiver not responding"));
-        assert!(visible(&s, false, true).is_empty());
-        s.fans.push(Output {
-            id: P28.into(),
-            rpm: Some(0),
-            ..Default::default()
-        });
-        assert_eq!(p28_notice(&cfg, &s), None);
-        assert_eq!(visible(&s, false, false).len(), 1);
-    }
     #[test]
     fn empty_headers_stay_reachable_without_listing_missing_devices() {
         let mut s = Snapshot::default();

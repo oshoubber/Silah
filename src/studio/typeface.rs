@@ -5,9 +5,18 @@ pub(super) struct Picker {
     families: Vec<String>,
     query: String,
     cursor: usize,
+    preview: Option<(Id, usize, String)>,
 }
 
 impl Picker {
+    // Keep browsing outside the document, so dismissing the menu is lossless
+    // and committing with Enter or a click creates one undo step.
+    pub(super) fn family<'a>(&'a self, ctx: &Context, index: usize, saved: &'a str) -> &'a str {
+        match &self.preview {
+            Some((popup, layer, name)) if *layer == index && Popup::is_id_open(ctx, *popup) => name,
+            _ => saved,
+        }
+    }
     pub(super) fn show(&mut self, ui: &mut Ui, index: usize, family: &mut String) {
         let id = ui.scope_id().with(("typeface", index));
         let r = row(ui, 30.);
@@ -19,10 +28,11 @@ impl Picker {
         highlight(ui, &anchor, open, 8);
         let p = ui.painter();
         let clip = r.with_max_x(r.right() - 29.).intersect(ui.clip_rect());
-        let name = if family.is_empty() {
+        let display = self.family(ui.ctx(), index, family);
+        let name = if display.is_empty() {
             "Choose font"
         } else {
-            family.as_str()
+            display
         };
         text(
             &p.with_clip_rect(clip),
@@ -45,6 +55,7 @@ impl Picker {
             // Refresh on each opening, so newly installed fonts appear without
             // restarting. Only names are enumerated, never the font files.
             self.families = platform::font_families();
+            self.preview = None;
             self.query.clear();
             self.cursor = self
                 .families
@@ -96,6 +107,9 @@ impl Picker {
                     self.cursor = 0;
                 }
                 if matches.is_empty() {
+                    if self.preview.take().is_some() {
+                        ui.ctx().request_repaint();
+                    }
                     ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                         sub(
                             ui,
@@ -115,6 +129,10 @@ impl Picker {
                     self.cursor = self.cursor.saturating_sub(1);
                 }
                 self.cursor = self.cursor.min(matches.len() - 1);
+                if down || up || input.changed() {
+                    self.preview = Some((id, index, matches[self.cursor].clone()));
+                    ui.ctx().request_repaint();
+                }
                 if enter {
                     choice = Some(matches[self.cursor].clone());
                 }
@@ -134,7 +152,12 @@ impl Picker {
                         let selected = name.eq_ignore_ascii_case(family);
                         let r = row(ui, 30.).shrink2(vec2(3., 0.));
                         let resp = hit(ui, r, name, name, selected);
-                        highlight(ui, &resp, focused && i == self.cursor || selected, 7);
+                        highlight(
+                            ui,
+                            &resp,
+                            if focused { i == self.cursor } else { selected },
+                            7,
+                        );
                         let tint = if selected { BLUE } else { TEXT };
                         let clip = r.with_max_x(r.right() - 29.).intersect(ui.clip_rect());
                         text(
@@ -158,6 +181,7 @@ impl Picker {
                 });
             });
         if let Some(name) = choice {
+            self.preview = None;
             *family = name;
             Popup::close_id(ui.ctx(), id);
             ui.ctx().request_repaint();
@@ -176,39 +200,38 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    pub(super) fn paint(
-        &mut self,
-        p: &Painter,
-        layer: &Layer,
-        value: String,
-        pos: Pos2,
-        zoom: f32,
-        tint: Color32,
-    ) {
-        if value.is_empty() {
-            return;
-        }
-        let size = layer.font_size as i32;
-        if self.size != size || self.family != layer.font_family || self.text != value {
-            self.family.clone_from(&layer.font_family);
+    pub(super) fn prepare(&mut self, ctx: &Context, family: &str, size: f32, value: String) {
+        let size = size as i32;
+        if self.size != size || self.family != family || self.text != value {
+            family.clone_into(&mut self.family);
             self.size = size;
             self.text = value;
-            self.image = media::text_mask(layer, &self.text)
-                .ok()
-                .map(|(mask, x, y)| {
-                    let size = [mask.width() as usize, mask.height() as usize];
-                    let pixels = mask
-                        .into_raw()
-                        .into_iter()
-                        .map(Color32::from_white_alpha)
-                        .collect();
-                    let texture = p.ctx().load_texture(
-                        "OLED text",
-                        ColorImage::new(size, pixels),
-                        TextureOptions::LINEAR,
-                    );
-                    (texture, vec2(x as f32, y as f32))
-                });
+            if self.text.is_empty() {
+                self.image = None;
+                return;
+            }
+            self.image =
+                media::text_mask(family, size as f32, &self.text)
+                    .ok()
+                    .map(|(mask, x, y)| {
+                        let size = [mask.width() as usize, mask.height() as usize];
+                        let pixels = mask
+                            .into_raw()
+                            .into_iter()
+                            .map(Color32::from_white_alpha)
+                            .collect();
+                        let texture = ctx.load_texture(
+                            "OLED text",
+                            ColorImage::new(size, pixels),
+                            TextureOptions::LINEAR,
+                        );
+                        (texture, vec2(x as f32, y as f32))
+                    });
+        }
+    }
+    pub(super) fn paint(&self, p: &Painter, layer: &Layer, pos: Pos2, zoom: f32, tint: Color32) {
+        if self.text.is_empty() {
+            return;
         }
         if let Some((tex, offset)) = &self.image {
             let dst = Rect::from_min_size(pos - *offset * zoom, tex.resolution_vec2() * zoom);
@@ -228,7 +251,7 @@ impl Preview {
                 pos,
                 Align2::LEFT_TOP,
                 &self.text,
-                FontId::proportional((size as f32 * zoom).max(2.)),
+                FontId::proportional((self.size as f32 * zoom).max(2.)),
                 tint,
             );
         }
@@ -272,12 +295,7 @@ mod tests {
         assert!(fonts.iter().all(|f| !f.is_empty() && !f.starts_with('@')));
         let mask = |family: &str| {
             assert!(fonts.iter().any(|f| f == family));
-            let layer = Layer {
-                font_family: family.into(),
-                font_size: 64.,
-                ..Default::default()
-            };
-            media::text_mask(&layer, "Silah 42").unwrap().0
+            media::text_mask(family, 64., "Silah 42").unwrap().0
         };
         assert_ne!(mask("Arial"), mask("Courier New"));
     }
@@ -293,7 +311,8 @@ mod tests {
                     font_size: 48.,
                     ..Default::default()
                 };
-                cache.paint(ui.painter(), &layer, "42".into(), pos2(x, 0.), 0.5, TEXT);
+                cache.prepare(ui.ctx(), name, 48., "42".into());
+                cache.paint(ui.painter(), &layer, pos2(x, 0.), 0.5, TEXT);
                 cache.image.as_ref().unwrap().0.id()
             };
             let first = paint("Arial", 0.);
@@ -311,6 +330,7 @@ mod tests {
             let mut picker = Picker::default();
             let mut family = String::from("Saved font");
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(980., 650.));
+            let preview = std::cell::RefCell::new(String::new());
             let mut render = |events, family: &mut String| {
                 let mut raw = RawInput {
                     events,
@@ -329,6 +349,8 @@ mod tests {
                             "fonts",
                         );
                         picker.show(&mut panel, 0, family);
+                        *preview.borrow_mut() = picker.family(panel.ctx(), 0, family).to_string();
+                        assert_eq!(picker.family(panel.ctx(), 1, "Other layer"), "Other layer");
                     });
                 });
                 out.textures_delta.clear();
@@ -355,11 +377,23 @@ mod tests {
             render(click(anchor), &mut family);
             render(vec![], &mut family);
             render(vec![Event::Text("Arial".into())], &mut family);
+            assert_eq!(&*preview.borrow(), "Arial");
             render(vec![key(Key::ArrowDown)], &mut family);
+            assert_ne!(&*preview.borrow(), "Arial");
+            assert_eq!(family, "Courier New");
             render(vec![key(Key::ArrowUp)], &mut family);
+            assert_eq!(&*preview.borrow(), "Arial");
+            assert_eq!(family, "Courier New");
             render(vec![key(Key::Enter)], &mut family);
             assert_eq!(family, "Arial");
             render(vec![], &mut family);
+            render(click(anchor), &mut family);
+            render(vec![], &mut family);
+            render(vec![key(Key::ArrowDown)], &mut family);
+            assert_ne!(&*preview.borrow(), "Arial");
+            render(vec![key(Key::Escape)], &mut family);
+            render(vec![], &mut family);
+            assert_eq!(&*preview.borrow(), "Arial");
             render(click(anchor), &mut family);
             render(vec![], &mut family);
             let empty = render(

@@ -1,5 +1,45 @@
 use super::*;
 impl App {
+    fn sensor_setup(&mut self, ui: &mut Ui, upgrade: bool) {
+        if self.setup_pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                sub(ui, "Finish setup in the Windows dialog.");
+            });
+        } else if crate::setup::available() || self.demo {
+            let (text, action) = if upgrade {
+                (
+                    "Update Silah CPU Sensor to read saved motherboard fan speeds.",
+                    "Update sensor",
+                )
+            } else {
+                (
+                    "Included with Silah. Requires one-time Windows approval.",
+                    "Enable CPU temperature",
+                )
+            };
+            sub(ui, text);
+            ui.add_space(6.);
+            if primary(ui, action).clicked() {
+                if self.demo {
+                    self.setup_message = "Preview only. No changes were made.".into();
+                } else {
+                    self.setup_pending = true;
+                    self.setup_message.clear();
+                    let notify = notice(ui.ctx(), &self.tx);
+                    std::thread::spawn(move || {
+                        let result = crate::setup::run(upgrade);
+                        notify(format!("@sensor-setup:{result}"));
+                    });
+                }
+            }
+            if !self.setup_message.is_empty() {
+                sub(ui, &self.setup_message);
+            }
+        } else {
+            sub(ui, "Use the portable build to install the sensor.");
+        }
+    }
     fn cpu_card(&mut self, ui: &mut Ui) {
         let installed = self.data.cpu_source == "Silah CPU Sensor";
         let card = Frame::new()
@@ -29,40 +69,13 @@ impl App {
             });
             if self.data.cpu.is_some() {
                 sub(ui, format!("Source  ·  {}", self.data.cpu_source));
-                return;
-            }
-            if installed {
+            } else if installed {
                 sub(ui, "Silah CPU Sensor is running. Waiting for a reading from your processor.");
-            } else {
-                if self.setup_pending {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        sub(ui, "Finish setup in the Windows dialog.");
-                    });
-                } else if crate::setup::available() || self.demo {
-                    sub(ui, "Included with Silah. Requires one-time Windows approval.");
-                    ui.add_space(6.);
-                    if primary(ui, "Enable CPU temperature").clicked() {
-                        if self.demo {
-                            self.setup_message = "Preview only. No changes were made.".into();
-                        } else {
-                            self.setup_pending = true;
-                            self.setup_message.clear();
-                            let notify = notice(ui.ctx(), &self.tx);
-                            std::thread::spawn(move || {
-                                let result = crate::setup::run();
-                                notify(format!("@sensor-setup:{result}"));
-                            });
-                        }
-                    }
-                    if !self.setup_message.is_empty() {
-                        sub(ui, &self.setup_message);
-                    }
-                } else {
-                    sub(ui, "Use the portable build to enable CPU temperature.");
-                }
+            }
+            if self.data.needs_sensor_update || (!installed && self.data.cpu.is_none()) {
+                self.sensor_setup(ui,self.data.needs_sensor_update);
                 ui.collapsing("What changes on this PC?", |ui| {
-                    sub(ui, "Silah adds a small Windows service and the signed PawnIO driver if needed. No other monitoring app is required.");
+                    sub(ui, "The service reads CPU temperature and supported motherboard fan RPM. It cannot change speeds. Setup adds the signed PawnIO driver if needed.");
                     sub(ui, "The service stops reading when Silah exits. Remove Silah CPU Sensor in Windows Settings to uninstall it. The shared driver stays installed.");
                 });
             }

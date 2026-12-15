@@ -82,7 +82,7 @@ Add-InstallerRow Directory @('SilahSensorFolder','ProgramFiles64Folder','SILAHCP
 New-InstallerTable Component 'Component CHAR(72) NOT NULL,ComponentId CHAR(38),Directory_ CHAR(72) NOT NULL,Attributes SHORT NOT NULL,Condition CHAR(255),KeyPath CHAR(72)' Component
 Add-InstallerRow Component @('Sensor','{249C2076-3B51-4FF4-B26D-F538633DA7B2}','SilahSensorFolder',256,$null,'SilahCpuSensor.exe')
 New-InstallerTable Feature 'Feature CHAR(38) NOT NULL,Feature_Parent CHAR(38),Title CHAR(64) LOCALIZABLE,Description CHAR(255) LOCALIZABLE,Display SHORT,Level SHORT NOT NULL,Directory_ CHAR(72),Attributes SHORT NOT NULL' Feature
-Add-InstallerRow Feature @('CpuSensor',$null,'Silah CPU Sensor','Reads processor temperature for Silah.',1,1,$null,0)
+Add-InstallerRow Feature @('CpuSensor',$null,'Silah CPU Sensor','Reads CPU temperature and motherboard fan speeds for Silah.',1,1,$null,0)
 New-InstallerTable FeatureComponents 'Feature_ CHAR(38) NOT NULL,Component_ CHAR(72) NOT NULL' 'Feature_,Component_'
 Add-InstallerRow FeatureComponents @('CpuSensor','Sensor')
 New-InstallerTable File 'File CHAR(72) NOT NULL,Component_ CHAR(72) NOT NULL,FileName CHAR(255) NOT NULL LOCALIZABLE,FileSize LONG NOT NULL,Version CHAR(72),Language CHAR(20),Attributes SHORT,Sequence SHORT NOT NULL' File
@@ -93,7 +93,7 @@ $columns['_Streams']=@('Name','Data')
 Add-InstallerRow _Streams @('sensor.cab',(Get-Item $cab))
 
 New-InstallerTable ServiceInstall 'ServiceInstall CHAR(72) NOT NULL,Name CHAR(255) NOT NULL,DisplayName CHAR(255) LOCALIZABLE,ServiceType LONG NOT NULL,StartType LONG NOT NULL,ErrorControl LONG NOT NULL,LoadOrderGroup CHAR(255),Dependencies CHAR(255),StartName CHAR(255),Password CHAR(255),Arguments CHAR(255),Component_ CHAR(72) NOT NULL,Description CHAR(255) LOCALIZABLE' ServiceInstall
-Add-InstallerRow ServiceInstall @('Sensor','SilahCpuSensor','Silah CPU Sensor',16,2,32769,$null,$null,$null,$null,$null,'Sensor','Reads CPU temperature only while Silah is active. No fan or lighting commands.')
+Add-InstallerRow ServiceInstall @('Sensor','SilahCpuSensor','Silah CPU Sensor',16,2,32769,$null,$null,$null,$null,$null,'Sensor','Reads CPU temperature and supported fan speeds on demand. Cannot change fan speeds or lighting.')
 New-InstallerTable ServiceControl 'ServiceControl CHAR(72) NOT NULL,Name CHAR(255) NOT NULL,Event SHORT NOT NULL,Arguments CHAR(255),Wait SHORT,Component_ CHAR(72) NOT NULL' ServiceControl
 Add-InstallerRow ServiceControl @('Sensor','SilahCpuSensor',163,$null,1,'Sensor')
 # AppSearch always queries Signature, even for a raw registry value.
@@ -116,8 +116,8 @@ Add-InstallerRow TextStyle @('Title','Segoe UI',13,$null,1)
 New-InstallerTable Dialog 'Dialog CHAR(72) NOT NULL,HCentering SHORT NOT NULL,VCentering SHORT NOT NULL,Width SHORT NOT NULL,Height SHORT NOT NULL,Attributes LONG,Title CHAR(128) LOCALIZABLE,Control_First CHAR(50) NOT NULL,Control_Default CHAR(50),Control_Cancel CHAR(50)' Dialog
 Add-InstallerRow Dialog @('Setup',50,50,332,191,3,'Silah CPU Sensor Setup','Cancel','Cancel','Cancel')
 New-InstallerTable Control 'Dialog_ CHAR(72) NOT NULL,Control CHAR(50) NOT NULL,Type CHAR(20) NOT NULL,X SHORT NOT NULL,Y SHORT NOT NULL,Width SHORT NOT NULL,Height SHORT NOT NULL,Attributes LONG,Property CHAR(50),Text CHAR(0) LOCALIZABLE,Control_Next CHAR(50),Help CHAR(50) LOCALIZABLE' 'Dialog_,Control'
-Add-InstallerRow Control @('Setup','Heading','Text',19,16,298,24,3,$null,'{\Title}Enable CPU temperature in Silah?',$null,$null)
-Add-InstallerRow Control @('Setup','Body','Text',20,48,292,41,3,$null,'Setup installs a Windows service that reads CPU temperature while Silah is running. Silah itself opens normally, without administrator access.',$null,$null)
+Add-InstallerRow Control @('Setup','Heading','Text',19,16,298,24,3,$null,'{\Title}Enable hardware readings in Silah?',$null,$null)
+Add-InstallerRow Control @('Setup','Body','Text',20,48,292,41,3,$null,'Setup adds a service that reads CPU temperature and supported motherboard fan speeds on demand. It cannot change fan speeds.',$null,$null)
 $driverInfo = 'If needed, setup also installs the signed PawnIO driver. Removing the service leaves this shared driver installed.'
 Add-InstallerRow Control @('Setup','Driver','Text',20,94,292,45,3,$null,$driverInfo,$null,$null)
 Add-InstallerRow Control @('Setup','Cancel','PushButton',161,149,69,24,3,$null,'Cancel','Install',$null)

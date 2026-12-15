@@ -588,10 +588,10 @@ impl Studio {
                     }
                 }
                 _ => {
-                    self.labels
-                        .entry(i)
-                        .or_default()
-                        .paint(&p, l, l.label(s), b.min, z, c);
+                    let family = self.typeface.family(ui.ctx(), i, &l.font_family);
+                    let preview = self.labels.entry(i).or_default();
+                    preview.prepare(ui.ctx(), family, l.font_size, l.label(s));
+                    preview.paint(&p, l, b.min, z, c);
                 }
             }
             if self.selection.contains(&i) {

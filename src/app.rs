@@ -92,6 +92,7 @@ fn demo_data(cfg: &mut Settings) -> Snapshot {
         (P28, "P28 fan group", 1150),
     ] {
         s.fans.push(Output {
+            read_only: false,
             id: id.into(),
             name: name.into(),
             rpm: Some(rpm),
@@ -137,6 +138,7 @@ fn demo_data(cfg: &mut Settings) -> Snapshot {
         cfg.state.screen_brightness = 100;
         s.fans.retain(|f| f.id != P28);
         s.fans.push(Output {
+            read_only: false,
             id: "hid:hub:4".into(),
             name: "Unused port".into(),
             rpm: None,
@@ -1309,10 +1311,74 @@ mod ui_tests {
         assert_eq!(p.app.cfg, p.app.saved);
     }
     #[test]
+    fn named_radiator_banks_fit_beside_three_usb_groups_without_controls() {
+        for (width, height, scale) in [(924., 460., 1.), (1184., 623., 1.25), (924., 460., 2.)] {
+            let mut p = Preview::new();
+            p.app.data.fans.retain(|fan| fan.id != P28);
+            for (index, name) in [(1, "P28 1"), (3, "P28 2")] {
+                let id = format!("/lpc/it8696e/0/control/{index}");
+                p.app.cfg.state.fan_aliases.insert(id.clone(), name.into());
+                p.app.fan = id;
+            }
+            crate::sensors::board::add_readings(
+                &p.app.cfg.state,
+                crate::sensor_wire::FanSample {
+                    chip: 0x8696,
+                    rpm: [Some(1900), Some(773), None, Some(1075), None, None],
+                },
+                &mut p.app.data.fans,
+            );
+            p.app.data.fans.push(Output {
+                id: "hid:hub:4".into(),
+                ..Default::default()
+            });
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut out = p.ctx.run_ui(input, |ui| {
+                CentralPanel::no_frame().show(ui, |ui| p.app.devices(ui, false));
+            });
+            out.textures_delta.clear();
+            let mut names = Vec::new();
+            for shape in &out.shapes {
+                if let Shape::Text(t) = &shape.shape {
+                    let text = t.galley.text();
+                    if text.starts_with("SL-Infinity") || text.starts_with("P28 ") {
+                        assert!(
+                            shape
+                                .clip_rect
+                                .contains_rect(Rect::from_min_size(t.pos, t.galley.size())),
+                            "{text} clipped at {scale}"
+                        );
+                    }
+                    names.push(text);
+                }
+            }
+            for label in [
+                "6",
+                "P28 1",
+                "P28 2",
+                "773 RPM   ·   Motherboard",
+                "1075 RPM   ·   Motherboard",
+            ] {
+                assert!(names.contains(&label), "{label} missing from {names:?}");
+            }
+            assert!(!names.iter().any(|t| t.contains("receiver")
+                || matches!(*t, "Identify" | "Fan control" | "Fixed speed")));
+        }
+    }
+    #[test]
     fn idle_port_accordion_selects_without_mutating_assignments() {
         let mut p = Preview::new();
         p.app.data.fans.truncate(1);
         p.app.data.fans.push(Output {
+            read_only: false,
             id: "empty".into(),
             name: "Unused".into(),
             rpm: None,

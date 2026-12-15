@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Optional Silah CPU Sensor service. Only the Windows service manager can
 //! start this entry point. It has no command parser, UI, network or plugins.
+mod ite;
 mod pawn;
 mod sensor_wire;
 use std::{
@@ -120,6 +121,64 @@ fn publish(key: &Key, value: Option<f32>) -> Result<(), u32> {
     }
 }
 
+fn fan_bytes(sample: Option<&sensor_wire::FanSample>, now: u64) -> [u8; sensor_wire::FAN_BYTES] {
+    let mut bytes = [0; sensor_wire::FAN_BYTES];
+    bytes[..8].copy_from_slice(&now.to_le_bytes());
+    if let Some(sample) = sample {
+        bytes[8..10].copy_from_slice(&sample.chip.to_le_bytes());
+        for (slot, rpm) in bytes[10..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(sample.rpm)
+        {
+            *slot = (rpm.unwrap_or(0) as u16).to_le_bytes();
+        }
+    }
+    debug_assert_eq!(sensor_wire::FanSample::decode(&bytes, now).as_ref(), sample);
+    bytes
+}
+
+#[derive(Default)]
+struct FanMonitor {
+    reader: Option<ite::Reader>,
+    next_open: u64,
+    until: u64,
+    next_sample: u64,
+}
+impl FanMonitor {
+    fn tick(&mut self, key: &Key, wake: HANDLE, now: u64) {
+        if unsafe { WaitForSingleObject(wake, 0) } == WAIT_OBJECT_0 {
+            self.until = now + 12500;
+        }
+        if now >= self.until {
+            self.reader = None;
+            return;
+        }
+        if now < self.next_sample {
+            return;
+        }
+        self.next_sample = now + 950;
+        if self.reader.is_none() && now >= self.next_open {
+            self.reader = ite::Reader::open();
+            self.next_open = now + 10000;
+        }
+        let sample = self.reader.as_ref().and_then(ite::Reader::sample);
+        let bytes = fan_bytes(sample.as_ref(), now);
+        // A failed fan read must not interrupt CPU temperature monitoring.
+        unsafe {
+            RegSetValueExW(
+                key.0,
+                sensor_wire::FAN_VALUE,
+                0,
+                REG_BINARY,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn control(code: u32) {
     if matches!(code, SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN) {
         let stop = STOP.load(Ordering::Acquire);
@@ -156,15 +215,20 @@ fn run(handle: SERVICE_STATUS_HANDLE, stop: HANDLE) -> Result<(), u32> {
     let key = output_key()?;
     publish(&key, None)?;
     let event = demand_event(sensor_wire::WAKE)?;
+    let fan_event = demand_event(sensor_wire::FAN_WAKE)?;
     status(handle, SERVICE_RUNNING, 0);
-    let result = monitor(stop, event.0, |v| publish(&key, v));
+    let result = monitor(stop, event.0, |v, fans| {
+        publish(&key, v)?;
+        fans.tick(&key, fan_event.0, unsafe { GetTickCount64() });
+        Ok(())
+    });
     let _ = publish(&key, None);
     result
 }
 fn monitor(
     stop: HANDLE,
     event: HANDLE,
-    write: impl Fn(Option<f32>) -> Result<(), u32>,
+    mut write: impl FnMut(Option<f32>, &mut FanMonitor) -> Result<(), u32>,
 ) -> Result<(), u32> {
     let signals = [stop, event];
     loop {
@@ -174,6 +238,7 @@ fn monitor(
             1 => {}
             _ => return Err(unsafe { GetLastError() }),
         }
+        let mut fans = FanMonitor::default();
         let mut cpu = None;
         let mut next_open = 0;
         let mut misses = 0;
@@ -184,7 +249,7 @@ fn monitor(
                 last_demand = now;
             }
             if now.saturating_sub(last_demand) > 12500 {
-                write(None)?;
+                write(None, &mut fans)?;
                 break;
             }
             if cpu.is_none() && now >= next_open {
@@ -201,7 +266,7 @@ fn monitor(
                     misses = 0;
                 }
             }
-            write(reading)?;
+            write(reading, &mut fans)?;
             match unsafe { WaitForSingleObject(stop, 600) } {
                 WAIT_OBJECT_0 => return Ok(()),
                 WAIT_TIMEOUT => {}
@@ -248,7 +313,23 @@ mod tests {
         let event = demand_event(null()).unwrap();
         let stop = Handle(unsafe { CreateEventW(null(), 1, 1, null()) });
         assert!(!stop.0.is_null());
-        monitor(stop.0, event.0, |_| panic!("Unexpected sample")).unwrap();
+        monitor(stop.0, event.0, |_, _| panic!("Unexpected sample")).unwrap();
+    }
+    #[test]
+    fn motherboard_sample_requires_a_known_chip_and_recent_readings() {
+        use sensor_wire::FanSample;
+        let sample = FanSample {
+            chip: 0x8696,
+            rpm: [Some(2149), Some(781), None, Some(1075), None, None],
+        };
+        let now = 40_000;
+        let mut bytes = fan_bytes(Some(&sample), now);
+        assert_eq!(FanSample::decode(&bytes, now + 1200), Some(sample));
+        assert!(FanSample::decode(&bytes, now + 1801).is_none());
+        assert!(FanSample::decode(&bytes, now - 1).is_none());
+        bytes[9] = 0xff;
+        assert!(FanSample::decode(&bytes, now).is_none());
+        assert!(FanSample::decode(&fan_bytes(None, now), now).is_none());
     }
     #[test]
     fn service_wire_round_trip() {

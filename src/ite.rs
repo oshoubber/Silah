@@ -1,0 +1,162 @@
+//! Fixed tachometer reads for the primary ITE chip on the X870E AORUS MASTER.
+//! No secondary controller probe or fan mode, PWM or speed commands here.
+use crate::pawn::{Pawn, with_bus};
+use crate::sensor_wire::FanSample;
+use std::{ffi::CStr, thread, time::Duration};
+use windows_sys::{Win32::System::Registry::*, w};
+
+const LOW: [u8; 6] = [13, 14, 15, 128, 130, 76];
+const HIGH: [u8; 6] = [24, 25, 26, 129, 131, 77];
+pub(crate) const MASK: [u8; 6] = [0, 0, 0, 16, 32, 4];
+fn product() -> Option<String> {
+    let mut buf = [0u16; 96];
+    let mut len = std::mem::size_of_val(&buf) as u32;
+    if unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("HARDWARE\\DESCRIPTION\\System\\BIOS"),
+            w!("BaseBoardProduct"),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    } != 0
+    {
+        return None;
+    }
+    Some(
+        String::from_utf16_lossy(&buf)
+            .trim_end_matches('\0')
+            .trim()
+            .into(),
+    )
+}
+fn rpm(n: u16) -> Option<u32> {
+    if (81..65535).contains(&n) {
+        Some((675000. / n as f32).round() as u32)
+    } else {
+        None
+    }
+}
+pub(crate) struct Port(Pawn);
+impl Port {
+    fn call(&self, cmd: &CStr, args: &[u64], n: usize) -> Option<u16> {
+        let mut out = 0;
+        let mut written = 0;
+        let hr = unsafe {
+            (self.0.execute)(
+                self.0.handle,
+                cmd.as_ptr().cast(),
+                args.as_ptr(),
+                args.len(),
+                &mut out,
+                n,
+                &mut written,
+            )
+        };
+        (hr >= 0 && written == n).then_some(out as u16)
+    }
+    pub(crate) fn put(&self, address: u16, value: u8) -> Option<()> {
+        self.call(c"ioctl_pio_outb", &[address as u64, value as u64], 0)
+            .map(drop)
+    }
+    fn get(&self, address: u16) -> Option<u8> {
+        self.call(c"ioctl_pio_inb", &[address as u64], 1)
+            .map(|v| v as u8)
+    }
+    fn identify(&self) -> Option<(u16, u16)> {
+        self.call(c"ioctl_select_slot", &[0], 0)?;
+        let result = (|| {
+            for b in [135, 1, 85, 85] {
+                self.put(46, b)?;
+            }
+            let chip = self.call(c"ioctl_superio_inw", &[32], 1)?;
+            if !matches!(chip, 0x8689 | 0x8696) {
+                return None;
+            }
+            self.call(c"ioctl_find_bars", &[], 0)?;
+            self.call(c"ioctl_superio_outb", &[7, 4], 0)?;
+            let base = self.call(c"ioctl_superio_inw", &[96], 1)?;
+            thread::sleep(Duration::from_millis(1));
+            if base != self.call(c"ioctl_superio_inw", &[96], 1)?
+                || base < 256
+                || base & 0xf007 != 0
+            {
+                return None;
+            }
+            Some((chip, base))
+        })();
+        self.put(46, 2)?;
+        self.put(47, 2)?;
+        result
+    }
+}
+pub struct Reader {
+    pub(crate) port: Port,
+    pub(crate) base: u16,
+    pub(crate) chip: u16,
+}
+impl Reader {
+    pub fn open() -> Option<Self> {
+        if !product()?.eq_ignore_ascii_case("X870E AORUS MASTER") {
+            return None;
+        }
+        let port = Port(Pawn::load(include_bytes!("../assets/LpcIO.bin"))?);
+        with_bus(w!("Global\\Access_ISABUS.HTP.Method"), || {
+            let (chip, base) = port.identify()?;
+            let dev = Self { port, base, chip };
+            dev.valid()?;
+            Some(dev)
+        })?
+    }
+    pub(crate) fn read(&self, reg: u8) -> Option<u8> {
+        self.port.put(self.base + 5, reg)?;
+        let v = self.port.get(self.base + 6)?;
+        (self.port.get(self.base + 5)? == reg).then_some(v)
+    }
+    pub(crate) fn valid(&self) -> Option<()> {
+        if !matches!(self.read(88)?, 144 | 127)
+            || self.read(0)? & 0x10 == 0
+            || self.chip == 0x8689 && self.read(6)? & 0x60 != 0
+        {
+            return None;
+        }
+        Some(())
+    }
+    pub(crate) fn tach(&self, i: usize) -> Option<u32> {
+        rpm(u16::from_le_bytes([
+            self.read(LOW[i])?,
+            self.read(HIGH[i])?,
+        ]))
+    }
+
+    pub fn sample(&self) -> Option<FanSample> {
+        with_bus(w!("Global\\Access_ISABUS.HTP.Method"), || {
+            self.valid()?;
+            let enabled = self.read(12)?;
+            let rpm = std::array::from_fn(|i| {
+                // Only channels 4–6 have presence flags here. Control mode
+                // does not determine whether a tachometer can be read.
+                if enabled & MASK[i] == MASK[i] {
+                    self.tach(i)
+                } else {
+                    None
+                }
+            });
+            Some(FanSample {
+                chip: self.chip,
+                rpm,
+            })
+        })?
+    }
+}
+
+#[test]
+fn tach_readings() {
+    assert_eq!(rpm(675), Some(1000));
+    assert_eq!(rpm(864), Some(781));
+    assert_eq!(rpm(628), Some(1075));
+    assert_eq!(rpm(0), None);
+    assert_eq!(rpm(65535), None);
+}

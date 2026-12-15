@@ -3,6 +3,7 @@ mod app;
 mod controller;
 mod glass;
 mod hardware;
+mod ite;
 mod media;
 mod model;
 mod oled;
@@ -46,6 +47,22 @@ fn main() -> eframe::Result<()> {
     if args.get(1).is_some_and(|v| v == "--gpu") {
         sensors::gpu_child();
         return Ok(());
+    }
+    if args.get(1).is_some_and(|v| v == "--probe-fans") {
+        // Only read the fixed sensor sample. No profile, USB or control path.
+        for _ in 0..20 {
+            if let Some(sample) = sensors::fan_sample() {
+                println!("IT{:04X}E RPM {:?}", sample.chip, sample.rpm);
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        if let Some(sample) = ite::Reader::open().and_then(|r| r.sample()) {
+            println!("Direct IT{:04X}E RPM {:?}", sample.chip, sample.rpm);
+            return Ok(());
+        }
+        eprintln!("No fresh motherboard RPM sample");
+        std::process::exit(1);
     }
     if args.get(1).is_some_and(|v| v == "--probe") {
         let gpu = sensors::Gpu::new();

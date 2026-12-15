@@ -1,5 +1,5 @@
 //! Silah CPU Sensor v1. No drivers or executable commands cross this boundary.
-//! One atomic registry value is kept only in memory, never a file on disk.
+//! Each timestamped registry value is volatile and written atomically.
 use windows_sys::w;
 pub const WAKE: *const u16 = w!("Global\\SilahCpuSensor.Demand.v1");
 pub const KEY: *const u16 = w!("SOFTWARE\\SilahCpuSensor");
@@ -21,4 +21,29 @@ fn reject_stale_future_empty_and_implausible_samples() {
     assert_eq!(decode(v, 11801), None);
     assert_eq!(decode(10000 << 16, 10100), None);
     assert_eq!(decode((10000 << 16) | 14501, 10100), None);
+}
+
+pub const FAN_WAKE: *const u16 = w!("Global\\SilahCpuSensor.FanDemand.v1");
+pub const FAN_VALUE: *const u16 = w!("FanRPMv1");
+pub const FAN_BYTES: usize = 22;
+#[derive(Debug, PartialEq)]
+pub struct FanSample {
+    pub chip: u16,
+    pub rpm: [Option<u32>; 6],
+}
+
+impl FanSample {
+    pub fn decode(bytes: &[u8; FAN_BYTES], now: u64) -> Option<Self> {
+        let time = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+        let word = |i| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        let chip = word(8);
+        if now.checked_sub(time)? > 1800 || !matches!(chip, 0x8696 | 0x8689) {
+            return None;
+        }
+        let rpm = std::array::from_fn(|i| {
+            let value = u32::from(word(10 + 2 * i));
+            (1..=8400).contains(&value).then_some(value)
+        });
+        Some(Self { chip, rpm })
+    }
 }

@@ -70,9 +70,9 @@ fn installer() -> io::Result<PathBuf> {
 
 fn outcome(code: Option<i32>) -> String {
     match code {
-        Some(0) => "CPU setup finished. Checking for a temperature reading…".into(),
-        Some(1602 | 1223) => "Setup canceled. You can enable CPU temperature later.".into(),
-        Some(1641 | 3010) => "Restart Windows to finish enabling CPU temperature.".into(),
+        Some(0) => "Sensor setup finished. Checking readings…".into(),
+        Some(1602 | 1223) => "Setup canceled. You can try again later.".into(),
+        Some(1641 | 3010) => "Restart Windows to finish sensor setup.".into(),
         Some(1618) => "Another setup is running. Try again when it finishes.".into(),
         Some(1638) => {
             "Remove the previous Silah CPU Sensor in Windows Settings, then try again.".into()
@@ -84,17 +84,19 @@ fn outcome(code: Option<i32>) -> String {
     }
 }
 
-pub fn run() -> String {
+pub fn run(upgrade: bool) -> String {
     let result = staged(PACKAGE, |path| {
         let exe = installer()?;
         // Standard interactive Windows Installer UI and Windows consent.
-        Command::new(&exe)
-            .current_dir(exe.parent().unwrap())
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(exe.parent().unwrap())
             .arg("/i")
             .arg(path)
-            .arg("/norestart")
-            .status()
-            .map(|status| outcome(status.code()))
+            .arg("/norestart");
+        if upgrade {
+            cmd.args(["REINSTALL=ALL", "REINSTALLMODE=vomus"]);
+        }
+        cmd.status().map(|status| outcome(status.code()))
     });
     result.unwrap_or_else(|e| format!("Could not start CPU setup. {e}"))
 }

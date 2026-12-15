@@ -308,6 +308,8 @@ impl Ramp {
 }
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Output {
+    #[serde(default)]
+    pub read_only: bool,
     pub id: String,
     pub name: String,
     pub rpm: Option<u32>,
@@ -324,7 +326,7 @@ pub struct Snapshot {
     pub oled: bool,
     pub telemetry: bool,
     #[serde(default)]
-    pub p28_usb_present: bool,
+    pub needs_sensor_update: bool,
     pub cpu_source: String,
     pub blocked: bool,
 }
