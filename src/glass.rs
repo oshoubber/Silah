@@ -113,14 +113,10 @@ impl Clock {
         true
     }
 }
-pub fn advance(ui: &Ui) {
-    let (now, foreground) = ui.input(|i| {
-        (
-            i.time,
-            i.focused && !i.viewport().minimized.unwrap_or(false),
-        )
-    });
-    let enabled = ui.style().animation_time > 0. && foreground;
+pub fn advance(ui: &Ui, hwnd: windows_sys::Win32::Foundation::HWND) {
+    let (now, focused, minimized) = ui.input(|i| (i.time, i.focused, i.viewport().minimized));
+    let enabled = ui.style().animation_time > 0.
+        && ((focused && minimized != Some(true)) || crate::platform::panel_active(hwnd));
     let animate = ui.data_mut(|d| {
         d.get_temp_mut_or_default::<Clock>(Id::unique("lagoon-clock"))
             .tick(now, enabled)

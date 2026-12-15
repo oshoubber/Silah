@@ -65,6 +65,18 @@ pub fn activate() {
     }
 }
 const OPEN: u32 = WM_APP + 144;
+// eframe may still have the previous focus state when the tray callback
+// finishes. Query the owning UI thread without changing keyboard routing.
+pub fn panel_active(hwnd: HWND) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
+    !hwnd.is_null()
+        && unsafe {
+            IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && (GetForegroundWindow() == hwnd
+                    || (GetActiveWindow() == hwnd && GetFocus() == hwnd))
+        }
+}
 pub fn focus_visible_panel(hwnd: HWND) -> bool {
     unsafe {
         if IsWindowVisible(hwnd) == 0 {
@@ -75,6 +87,7 @@ pub fn focus_visible_panel(hwnd: HWND) -> bool {
             // focus are separate. Only call this on the panel's own thread.
             SetForegroundWindow(hwnd);
             windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null(), 0);
         }
         true
     }

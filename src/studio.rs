@@ -1006,17 +1006,27 @@ impl Studio {
             bounds.with_min_y(bounds.bottom() - 49.),
             "send",
         );
-        footer.horizontal_centered(|ui| {
-            let space = if armed { 139. } else { 0. };
+        footer.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if armed {
+                send = primary(ui, "Send to display")
+                    .on_hover_text("Save settings and send this composition to the OLED")
+                    .clicked();
+            }
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width() - space, 48.),
+                vec2(ui.available_width(), 48.),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 2.;
                     section(ui, "2288 × 1080");
                     sub(
                         ui,
-                        if scene.layers.iter().any(Layer::animated) {
+                        if ui.available_width() < 190. {
+                            if scene.layers.iter().any(|l| l.kind == 7) {
+                                "Scroll to zoom"
+                            } else {
+                                "Drag to move"
+                            }
+                        } else if scene.layers.iter().any(Layer::animated) {
                             "First frame   ·   Scroll to zoom"
                         } else if scene.layers.iter().any(|l| l.kind == 7) {
                             "Scroll to zoom   ·   Drag to pan"
@@ -1026,13 +1036,6 @@ impl Studio {
                     );
                 },
             );
-            if armed
-                && primary(ui, "Send to display")
-                    .on_hover_text("Save settings and send this composition to the OLED")
-                    .clicked()
-            {
-                send = true;
-            }
         });
         if self.single_side.is_some_and(|(i, _)| {
             self.selection.len() != 1

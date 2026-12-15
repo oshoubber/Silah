@@ -920,7 +920,7 @@ impl eframe::App for App {
         CentralPanel::no_frame().show(ui, |ui| {
             let r = ui.max_rect();
             let radius = shell::corner_radius(&ctx);
-            crate::glass::advance(ui);
+            crate::glass::advance(ui, shell::window());
             pane(ui, r, radius, -1.);
             if self.updater.open() {
                 ui.disable();

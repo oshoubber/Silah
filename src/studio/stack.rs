@@ -1,4 +1,73 @@
 use super::*;
+const GROUP_HEIGHT: f32 = 34.;
+
+#[test]
+fn expanded_scrollbar_clears_group_and_layer_rows() {
+    for (width, dpi) in [(184., 1.), (224., 1.25), (282., 2.)] {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut studio = Studio::default();
+        let mut scene = Scene::default();
+        for i in 0..12 {
+            scene.layers.push(Layer {
+                name: format!("Temperature label with a long name {i}"),
+                group_name: Some(format!("Group {}", i / 2 + 1)),
+                ..Default::default()
+            });
+        }
+        let bounds = Rect::from_min_size(pos2(20., 20.), vec2(width, 222.));
+        let mut rows = 0;
+        let mut expanded = false;
+        for frame in 0..20 {
+            let mut input = RawInput {
+                time: Some(frame as f64 / 60.),
+                events: vec![Event::PointerMoved(bounds.right_top() + vec2(-2., 22.))],
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(450., 320.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpi);
+            let mut bar = 0.;
+            let mut out = ctx.run_ui(input, |ui| {
+                bar = ui.spacing().scroll.bar_width;
+                let mut stack = split(ui, bounds, "stack");
+                studio.stack(&mut stack, &mut scene);
+            });
+            out.textures_delta.clear();
+            if frame < 2 {
+                continue;
+            }
+            let limit = bounds.right() - bar - 5.;
+            for item in &out.shapes {
+                match &item.shape {
+                    Shape::Rect(r)
+                        if r.rect.width() > 110. && (r.rect.height() - 39.).abs() < 1. =>
+                    {
+                        rows += 1;
+                        assert!(r.rect.right() <= limit);
+                    }
+                    Shape::Text(t) if t.galley.text().starts_with("Group ") => {
+                        assert!(item.clip_rect.right() <= limit)
+                    }
+                    Shape::Rect(r)
+                        if (r.rect.right() - bounds.right()).abs() < 1.
+                            && (r.rect.width() - bar).abs() < 0.5 =>
+                    {
+                        expanded = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            rows > 0 && expanded,
+            "rows {rows}, expanded {expanded} at {dpi}x"
+        );
+    }
+}
 
 // Group names identify membership even in older scenes with interleaved layers.
 // Folding a group changes the list only, never the canvas or its stacking order.
@@ -96,7 +165,7 @@ impl Studio {
     }
 
     fn group_row(&mut self, ui: &mut Ui, scene: &Scene, name: &str, members: &[usize]) -> Response {
-        let b = row(ui, 24.);
+        let b = row(ui, GROUP_HEIGHT);
         let header = ui
             .interact(
                 b,
@@ -162,6 +231,9 @@ impl Studio {
         let list = blocks(&scene.layers);
         let mut dropped = None;
         let mut group_focus = false;
+        // Keep the full hover width and a gap outside the layer hit targets.
+        let scroll = &mut ui.spacing_mut().scroll;
+        scroll.floating_allocated_width = scroll.bar_width + 7.;
         ScrollArea::vertical()
             .id_salt("layers")
             .auto_shrink([false, false])
@@ -272,12 +344,14 @@ impl Studio {
                             } else {
                                 (bounds, block.members[0], *block.members.last().unwrap())
                             };
-                        let after =
-                            if group.is_some() && target == bounds && pos.y < bounds.top() + 24. {
-                                pos.y > bounds.top() + 12.
-                            } else {
-                                pos.y > target.center().y
-                            };
+                        let after = if group.is_some()
+                            && target == bounds
+                            && pos.y < bounds.top() + GROUP_HEIGHT
+                        {
+                            pos.y > bounds.top() + GROUP_HEIGHT / 2.
+                        } else {
+                            pos.y > target.center().y
+                        };
                         let y = if after { target.bottom() } else { target.top() };
                         ui.painter().hline(target.x_range(), y, (2., BLUE));
                         if ui.input(|i| i.pointer.any_released()) {

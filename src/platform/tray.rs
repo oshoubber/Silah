@@ -265,15 +265,46 @@ mod tests {
             assert!(!hwnd.is_null());
             assert_ne!(SetWindowSubclass(hwnd, Some(callback), ID as usize, 0), 0);
             assert!(!super::super::focus_visible_panel(hwnd));
+            assert!(!super::super::panel_active(hwnd));
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             SendMessageW(hwnd, CALLBACK, 0, packed(WM_LBUTTONDBLCLK));
+            assert!(super::super::panel_active(hwnd));
+            // On tray restore, the Windows UI thread can have focus several
+            // frames before egui receives its focus event.
+            let ctx = eframe::egui::Context::default();
+            let frame = |time, moving| {
+                let mut elapsed = 0.;
+                let mut out = ctx.run_ui(
+                    eframe::egui::RawInput {
+                        time: Some(time),
+                        focused: false,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        assert!(!ui.input(|i| i.focused));
+                        crate::glass::advance(ui, hwnd);
+                        assert_eq!(crate::glass::animating(ui), moving);
+                        elapsed = crate::glass::elapsed(ui);
+                    },
+                );
+                out.textures_delta.clear();
+                elapsed
+            };
+            let start = frame(0., true);
+            let advanced = frame(0.016, true);
+            assert!(advanced > start);
             assert_eq!(
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus(),
                 hwnd
             );
             ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(!super::super::panel_active(hwnd));
+            assert_eq!(frame(1., false), advanced);
             SendMessageW(hwnd, CALLBACK, 0, packed(NIN_SELECT));
             assert_eq!(IsIconic(hwnd), 0);
+            assert!(super::super::panel_active(hwnd));
+            assert_eq!(frame(2., true), advanced);
+            assert!(frame(2.016, true) > advanced);
             assert_eq!(
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus(),
                 hwnd

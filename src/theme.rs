@@ -423,21 +423,23 @@ pub fn slider<T: emath::Numeric>(
     let mut v = value.to_f64();
     let thumb = center(v);
     let mut resp = ui.interact(
-        Rect::from_center_size(thumb, vec2(22., 15.)),
+        Rect::from_center_size(thumb, vec2(28., 23.)),
         id,
         Sense::click_and_drag(),
     );
-    // Test the drawn capsule, excluding the track, glow and egui's proximity margin.
+    // Hover follows the visible pill. Allow a few extra points to grab its edge.
     let grab = id.with("grab");
     let size_id = id.with("thumb-size");
     let size = ui
         .data(|d| d.get_temp::<Vec2>(size_id))
         .unwrap_or(vec2(18., 12.));
-    let contains = |pos: Pos2| {
+    let contains = |pos: Pos2, padding: f32| {
         let d = (pos - thumb).abs();
-        vec2((d.x - (size.x - size.y) * 0.5).max(0.), d.y).length_sq() <= (size.y * 0.5).powi(2)
+        vec2((d.x - (size.x - size.y) * 0.5).max(0.), d.y).length_sq()
+            <= (size.y * 0.5 + padding).powi(2)
     };
-    let over = resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(contains));
+    let over =
+        resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| contains(pos, 0.)));
     if resp.hovered() {
         crate::shell::pointer::track();
     }
@@ -445,7 +447,7 @@ pub fn slider<T: emath::Numeric>(
         ui.data_mut(|d| d.remove::<f32>(grab));
         if resp.is_pointer_button_down_on()
             && let Some(pos) = ui.input(|i| i.pointer.press_origin())
-            && contains(pos)
+            && contains(pos, 3.)
         {
             ui.data_mut(|d| d.insert_temp(grab, pos.x - thumb.x));
         }
@@ -676,7 +678,16 @@ fn slider_halo_is_inside_parent_clip_at_both_limits() {
         render(vec![Event::PointerMoved(left), button(left, true)]);
         assert_eq!(render(vec![Event::PointerMoved(right)]).0, 50);
         render(vec![button(right, false)]);
-        render(vec![Event::PointerMoved(middle), button(middle, true)]);
+        // Grab just outside the resting pill, preserving the pointer offset.
+        let grip = middle + vec2(11., 0.);
+        assert_eq!(
+            render(vec![Event::PointerMoved(grip), button(grip, true)]).0,
+            50
+        );
+        assert_eq!(
+            render(vec![Event::PointerMoved(grip + vec2(14., 0.))]).0,
+            60
+        );
         assert_eq!(render(vec![Event::PointerMoved(left + vec2(1., 0.))]).0, 0);
         assert_eq!(render(vec![Event::PointerMoved(right)]).0, 100);
         assert_eq!(render(vec![button(right, false)]).0, 100);
@@ -889,18 +900,23 @@ pub fn icon(p: &Painter, center: Pos2, k: usize, c: Color32) {
         8 => line(v(-5., 0.), v(5., 0.)),
         9 => rect(-5., -5., 10., 10.),
         11 | 12 => {
-            let d = if k == 11 { -1. } else { 1. };
-            p.add(Shape::line(
-                (0..=30)
-                    .map(|i| {
-                        let angle = 0.25 + i as f32 * 0.152;
-                        v(d * angle.cos() * 7., angle.sin() * 7.)
-                    })
-                    .collect(),
-                st,
-            ));
-            line(v(0., -7.), v(-4. * d, -3.));
-            line(v(0., -7.), v(-4. * d, -10.));
+            // Mirror one continuous arc. The arrow sits in its open quadrant.
+            let dir = if k == 11 { -1. } else { 1. };
+            let arc = |i: i32| {
+                let a = (15. + i as f32 * 7.5).to_radians();
+                v(dir * 7.5 * a.cos(), 7.5 * a.sin())
+            };
+            let tip = v(dir * 7.5, -3.);
+            let tail = arc(0);
+            let wing = tip + vec2(0., -5.);
+            let shaft = tip - vec2(dir * 5., 0.);
+            let mut path: Vec<_> = (0..=40).map(arc).collect();
+            path.push(tip);
+            p.add(Shape::line(path, st));
+            p.add(Shape::line(vec![wing, tip, shaft], st));
+            for end in [tail, wing, shaft] {
+                p.circle_filled(end, st.width * 0.5, c);
+            }
         }
         13 | 14 => {
             let d = if k == 13 { -1. } else { 1. };

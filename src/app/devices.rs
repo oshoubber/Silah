@@ -570,11 +570,7 @@ impl App {
             });
         }
         let time_id = play_id.with("t");
-        let t = if play
-            && motion
-            && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false))
-            && ui.is_rect_visible(left)
-        {
+        let t = if play && motion && crate::glass::animating(ui) && ui.is_rect_visible(left) {
             // Share the foreground repaint requested by the background.
             let dt = ui.input(|i| i.unstable_dt.min(0.075));
             let t = ui.data(|d| d.get_temp::<f32>(time_id)).unwrap_or_default() + dt;
