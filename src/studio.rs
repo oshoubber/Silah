@@ -1,6 +1,7 @@
 use crate::model::Scene;
 use crate::{media, model::*, platform, theme::*};
 use eframe::egui::*;
+mod stack;
 mod typeface;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -33,6 +34,7 @@ type Preview = Receiver<(Layer, Result<ColorImage, String>)>;
 pub struct Studio {
     pub jog: (u8, u8),
     selection: BTreeSet<usize>,
+    collapsed: BTreeSet<String>,
     undo: VecDeque<Scene>,
     redo: Vec<Scene>,
     baseline: Option<Scene>,
@@ -202,7 +204,7 @@ fn layer_menu(ui: &mut Ui) -> Option<u8> {
         .horizontal(|ui| {
             ui.heading("Layers");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (r, res) = ui.allocate_exact_size(vec2(106., 30.), Sense::click());
+                let (r, res) = ui.allocate_exact_size(vec2(93., 30.), Sense::click());
                 res.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Add layer"));
                 if res.clicked() {
                     Popup::toggle_id(ui.ctx(), id);
@@ -216,16 +218,6 @@ fn layer_menu(ui: &mut Ui) -> Option<u8> {
                 ui.painter()
                     .vline(plus.x, plus.y - 4.0..=plus.y + 4., (1.5, c));
                 label(ui, r.left_center() + vec2(25., 0.), "Add layer", 13., c);
-                let arrow = r.right_center() - vec2(12., 0.);
-                let d = 2. - 4. * motion(ui, id.with("expanded"), open);
-                ui.painter().add(Shape::line(
-                    vec![
-                        arrow + vec2(-3.5, -d),
-                        arrow + vec2(0., d),
-                        arrow + vec2(3.5, -d),
-                    ],
-                    (1.5, c),
-                ));
                 res.on_hover_cursor(CursorIcon::PointingHand)
             })
             .inner
@@ -648,18 +640,7 @@ impl Studio {
         if self.selection.len() > 1 {
             sub(ui, format!("{} layers selected", self.selection.len()));
             if button(ui, "Group").clicked() {
-                let label = format!(
-                    "Group {}",
-                    scene
-                        .layers
-                        .iter()
-                        .filter(|l| l.group_name.is_some())
-                        .count()
-                        + 1
-                );
-                for &j in &self.selection {
-                    scene.layers[j].group_name = Some(label.clone());
-                }
+                self.group_selection(scene);
             }
             if button(ui, "Ungroup").clicked() {
                 for &j in &self.selection {
@@ -933,110 +914,10 @@ impl Studio {
         }
         self.thumbnails(ui.ctx(), scene, status);
         sub(&mut layers, "Drag to reorder   ·   Ctrl to select");
-        let mut dropped = None;
         let list = layers.available_rect_before_wrap();
         let mut stack = split(&mut layers, list.with_max_y(list.bottom() - 48.), "stack");
-        ScrollArea::vertical()
-            .id_salt("layers")
-            .auto_shrink([false, false])
-            .show(&mut stack, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 4.;
-                let mut previous = None;
-                for (i, l) in scene.layers.iter().enumerate() {
-                    let group = l.group_name.as_deref().filter(|s| !s.is_empty());
-                    if let Some(name) = group
-                        && previous != group
-                    {
-                        let b = row(ui, 24.);
-                        let header = hit(ui, b, ("group", i), name, false);
-                        let hot = hover(ui, &header);
-                        let down = motion(
-                            ui,
-                            header.id.with("press"),
-                            header.is_pointer_button_down_on(),
-                        );
-                        let color = DIM.lerp_to_gamma(BLUE, hot).lerp_to_gamma(TEXT, down);
-                        if header.clicked() {
-                            self.select_group(scene, name);
-                        }
-                        icon(ui.painter(), b.left_center() + vec2(12., 0.), 15, color);
-                        label(ui, b.left_center() + vec2(32., 0.), name, 13., color);
-                    }
-                    previous = group;
-                    let mut b = row(ui, 39.);
-                    if group.is_some() {
-                        b.min.x += 12.;
-                    }
-                    let selected = self.selection.contains(&i);
-                    let action = ui
-                        .interact(
-                            b,
-                            ui.scope_id().with(("stack-item", i)),
-                            Sense::click_and_drag(),
-                        )
-                        .on_hover_cursor(CursorIcon::Grab);
-                    action.widget_info(|| {
-                        WidgetInfo::selected(Role::Button, true, selected, &l.name)
-                    });
-                    if action.drag_started() && !selected {
-                        self.select(scene, i, false);
-                    }
-                    action.dnd_set_drag_payload(DraggedLayers(self.selection.clone()));
-                    if let Some(src) = action.dnd_hover_payload::<DraggedLayers>()
-                        && !src.0.contains(&i)
-                    {
-                        let after =
-                            ui.input(|i| i.pointer.hover_pos().is_some_and(|v| v.y > b.center().y));
-                        let y = if after { b.bottom() } else { b.top() };
-                        ui.painter().hline(b.x_range(), y, (2., BLUE));
-                        if let Some(src) = action.dnd_release_payload::<DraggedLayers>() {
-                            dropped = Some((src, i + usize::from(after)));
-                        }
-                    }
-                    highlight(ui, &action, selected, 8);
-                    let c = if selected { BLUE } else { DIM };
-                    icon(
-                        ui.painter(),
-                        b.left_center() + vec2(20., 0.),
-                        layer_icon(l.kind),
-                        c,
-                    );
-                    let mut name = split(
-                        ui,
-                        b.with_min_x(b.left() + 39.).shrink2(vec2(1., 5.)),
-                        ("layer", i),
-                    );
-                    name.horizontal_centered(|ui| {
-                        ui.add(
-                            Label::new(RichText::new(&l.name).color(if selected {
-                                BLUE
-                            } else {
-                                TEXT
-                            }))
-                            .truncate()
-                            .selectable(false)
-                            .sense(Sense::hover()),
-                        );
-                    });
-                    if action.on_hover_text(&l.name).clicked() {
-                        self.select(
-                            scene,
-                            i,
-                            ui.input(|i| i.modifiers.command || i.modifiers.shift),
-                        );
-                    }
-                }
-                if scene.layers.is_empty() {
-                    sub(ui, "Add media, text or a live reading to begin.");
-                }
-            });
-        if let Some((src, to)) = dropped {
-            self.selection = move_layers(&mut scene.layers, &src.0, to);
-        }
+        let slots = self.stack(&mut stack, scene);
         let mut tools = split(&mut layers, list.with_min_y(list.bottom() - 39.), "tools");
-        let single = self.selection.len() == 1;
-        let index = self.selection.first().copied().unwrap_or(0);
         let selected = !self.selection.is_empty();
         let mut delete = selected
             && !ui.ctx().memory(|m| m.focused().is_some())
@@ -1044,8 +925,8 @@ impl Studio {
         tools.horizontal_centered(|ui| {
             let w = (ui.available_width() - 27.) / 4.;
             for (i, (name, enabled)) in [
-                ("Move forward", single && index > 0),
-                ("Move backward", single && index + 1 < scene.layers.len()),
+                ("Move forward", slots[0].is_some()),
+                ("Move backward", slots[1].is_some()),
                 ("Duplicate", selected),
                 ("Delete", selected),
             ]
@@ -1077,9 +958,8 @@ impl Studio {
                 if enabled && res.on_hover_text(name).clicked() {
                     match i {
                         0 | 1 => {
-                            let j = if i == 0 { index - 1 } else { index + 1 };
-                            scene.layers.swap(index, j);
-                            self.selection = BTreeSet::from([j]);
+                            self.selection =
+                                move_layers(&mut scene.layers, &self.selection, slots[i].unwrap());
                         }
                         2 => {
                             let mut copies: Vec<_> = self

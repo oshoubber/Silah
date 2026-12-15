@@ -94,7 +94,7 @@ fn decode(wp: WPARAM, lp: LPARAM) -> Option<Event> {
     // Version 4 reports the semantic action as well as raw button events.
     // Acting on both can immediately reopen a dismissed menu.
     match lp as u16 as u32 {
-        NIN_SELECT | NIN_KEYSELECT => Some(Event::Open),
+        NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONDBLCLK => Some(Event::Open),
         WM_LBUTTONUP if !modern => Some(Event::Open),
         WM_RBUTTONUP if !modern => Some(Event::Menu),
         WM_CONTEXTMENU => Some(Event::Menu),
@@ -180,7 +180,7 @@ unsafe extern "system" fn callback(
                     if IsIconic(hwnd) != 0 {
                         ShowWindow(hwnd, SW_RESTORE);
                     }
-                    SetForegroundWindow(hwnd);
+                    super::focus_visible_panel(hwnd);
                 }
                 QUIT => {
                     EXIT.store(true, Ordering::Release);
@@ -264,6 +264,20 @@ mod tests {
             );
             assert!(!hwnd.is_null());
             assert_ne!(SetWindowSubclass(hwnd, Some(callback), ID as usize, 0), 0);
+            assert!(!super::super::focus_visible_panel(hwnd));
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SendMessageW(hwnd, CALLBACK, 0, packed(WM_LBUTTONDBLCLK));
+            assert_eq!(
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus(),
+                hwnd
+            );
+            ShowWindow(hwnd, SW_MINIMIZE);
+            SendMessageW(hwnd, CALLBACK, 0, packed(NIN_SELECT));
+            assert_eq!(IsIconic(hwnd), 0);
+            assert_eq!(
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus(),
+                hwnd
+            );
             for visible in [true, false] {
                 ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 for _ in 0..2 {
@@ -290,6 +304,11 @@ mod tests {
             Some(Event::Open)
         );
         assert_eq!(decode(0, packed(NIN_SELECT)), Some(Event::Open));
+        assert_eq!(decode(0, packed(WM_LBUTTONDBLCLK)), Some(Event::Open));
+        assert_eq!(
+            decode(ID as usize, WM_LBUTTONDBLCLK as LPARAM),
+            Some(Event::Open)
+        );
         assert_eq!(decode(0, packed(NIN_KEYSELECT)), Some(Event::Open));
         assert_eq!(decode(0, packed(WM_LBUTTONUP)), None);
         assert_eq!(decode(99, WM_RBUTTONUP as LPARAM), None);

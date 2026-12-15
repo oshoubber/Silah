@@ -66,7 +66,7 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 
 - Drop media onto the canvas or choose **Add layer**. Drag layers to move them or use the lower-right handle to resize them. Drag rows in **Layers** to change the stacking order.
 - For text, clocks and live readings, open **Typeface** to search installed Windows font families. Use ↑ and ↓ to preview each font on the selected layer. Click or press Enter to keep it, or Escape to cancel. Reopen the list after installing a font.
-- Ctrl-click to select multiple layers. Click a grouped item once for the group, then again for the individual member. Select the group heading to move everything together.
+- Ctrl-click to select multiple layers. Click a grouped item once for the group, then again for the individual member. Click a group heading to select it and collapse or expand its layers. Drag the heading or use the up and down arrows to move the whole group. Folding a group leaves the OLED unchanged.
 - Choose **Both** for one continuous crop across Front and Curve. If choosing one side would leave the other empty, Silah keeps **Both** selected. Use **Use Front only** or **Use Curve only** in the Inspector to leave the other side empty intentionally.
 - Scroll over selected media to zoom from 1× to 20× around the pointer. Drag to pan even at 1×. **Center** preserves zoom and **Reset** restores the original framing. The first decoded frame stays visible during edits.
 - With no selected media under the pointer, scrolling targets the top layer. It changes text size or resizes a shape around its center. One continuous scroll gesture takes one **Undo**.

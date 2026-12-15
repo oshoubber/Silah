@@ -52,6 +52,9 @@ pub fn activate() {
     unsafe {
         let window = FindWindowW(null(), w!("Silah · HydroShift II OLED"));
         if !window.is_null() && IsWindowVisible(window) == 0 {
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, &mut pid);
+            AllowSetForegroundWindow(pid);
             PostMessageW(window, OPEN, 0, 0);
             return;
         }
@@ -62,8 +65,44 @@ pub fn activate() {
     }
 }
 const OPEN: u32 = WM_APP + 144;
+pub fn focus_visible_panel(hwnd: HWND) -> bool {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        if IsIconic(hwnd) == 0 {
+            // Desktop foreground permission and this UI thread's keyboard
+            // focus are separate. Only call this on the panel's own thread.
+            SetForegroundWindow(hwnd);
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+        }
+        true
+    }
+}
+
+pub struct TrayOwner(HWND);
+impl TrayOwner {
+    // Keep the window that received the user's action alive through process creation.
+    pub fn hand_off(self, pid: u32) {
+        unsafe {
+            AllowSetForegroundWindow(pid);
+        }
+    }
+}
+impl Drop for TrayOwner {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.0);
+        }
+    }
+}
+pub enum TrayExit {
+    Open(TrayOwner),
+    Unavailable,
+    Quit,
+}
 // This hidden HWND has no graphics context. Hardware workers outlive the UI.
-pub fn wait_in_tray(demo: bool) -> bool {
+pub fn wait_in_tray(demo: bool) -> TrayExit {
     unsafe {
         let name = if demo {
             w!("Silah tray test")
@@ -85,24 +124,23 @@ pub fn wait_in_tray(demo: bool) -> bool {
             null(),
         );
         if hwnd.is_null() {
-            return true;
+            return TrayExit::Unavailable;
         }
+        let owner = TrayOwner(hwnd);
         let tray = Tray::install(hwnd);
         if tray.is_none() {
             eprintln!("Notification icon unavailable");
             if !demo {
-                DestroyWindow(hwnd);
-                return true;
+                return TrayExit::Unavailable;
             }
         }
         let mut msg = MSG::default();
-        let mut reopen = false;
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.hwnd == hwnd {
                 match msg.message {
                     OPEN => {
-                        reopen = true;
-                        break;
+                        SetForegroundWindow(hwnd);
+                        return TrayExit::Open(owner);
                     }
                     WM_CLOSE | WM_ENDSESSION => break,
                     _ => {}
@@ -111,9 +149,7 @@ pub fn wait_in_tray(demo: bool) -> bool {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        drop(tray);
-        DestroyWindow(hwnd);
-        reopen
+        TrayExit::Quit
     }
 }
 pub fn browse() -> Option<PathBuf> {

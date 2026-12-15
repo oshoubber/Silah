@@ -412,15 +412,51 @@ pub fn slider<T: emath::Numeric>(
             .on_hover_text("Click to enter a value");
         });
     });
-    let (r, mut resp) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click_and_drag());
+    let (id, r) = ui.allocate_space(vec2(ui.available_width(), 28.));
     let p = ui.painter();
     // Keep the entire halo inside the control, including at both limits.
-    // The outer margins remain clickable and map to the nearest limit.
     let track = r.shrink2(vec2(20_f32.min(r.width() * 0.4), 0.));
+    let center = |value: f64| {
+        let t = ((value - lo) / (hi - lo)).clamp(0., 1.) as f32;
+        track.left_center() + vec2(t * track.width(), 0.)
+    };
     let mut v = value.to_f64();
-    if let Some(at) = resp.interact_pointer_pos() {
-        let t = remap_clamp(at.x, track.x_range(), 0.0..=1.0);
+    let thumb = center(v);
+    let mut resp = ui.interact(
+        Rect::from_center_size(thumb, vec2(22., 15.)),
+        id,
+        Sense::click_and_drag(),
+    );
+    // Test the drawn capsule, excluding the track, glow and egui's proximity margin.
+    let grab = id.with("grab");
+    let size_id = id.with("thumb-size");
+    let size = ui
+        .data(|d| d.get_temp::<Vec2>(size_id))
+        .unwrap_or(vec2(18., 12.));
+    let contains = |pos: Pos2| {
+        let d = (pos - thumb).abs();
+        vec2((d.x - (size.x - size.y) * 0.5).max(0.), d.y).length_sq() <= (size.y * 0.5).powi(2)
+    };
+    let over = resp.hovered() && ui.input(|i| i.pointer.hover_pos().is_some_and(contains));
+    if resp.hovered() {
+        crate::shell::pointer::track();
+    }
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        ui.data_mut(|d| d.remove::<f32>(grab));
+        if resp.is_pointer_button_down_on()
+            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+            && contains(pos)
+        {
+            ui.data_mut(|d| d.insert_temp(grab, pos.x - thumb.x));
+        }
+    }
+    let offset = ui.data(|d| d.get_temp::<f32>(grab));
+    let held = resp.is_pointer_button_down_on() && offset.is_some();
+    if let Some(dx) = offset
+        && (held || resp.drag_stopped())
+        && let Some(at) = resp.interact_pointer_pos()
+    {
+        let t = remap_clamp(at.x - dx, track.x_range(), 0.0..=1.0);
         v = lo + ((hi - lo) * t as f64 / step).round() * step;
     }
     if resp.has_focus() {
@@ -440,19 +476,14 @@ pub fn slider<T: emath::Numeric>(
         resp.mark_changed();
     }
     resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), value.to_f64(), label));
-    let t = ((value.to_f64() - lo) / (hi - lo)).clamp(0., 1.) as f32;
-    let at = track.left_center() + vec2(t * track.width(), 0.);
+    let at = center(value.to_f64());
     p.line_segment(
         [track.left_center(), track.right_center()],
         (4., Color32::from_white_alpha(52)),
     );
     p.line_segment([track.left_center(), at], (4., BLUE));
-    let hot = motion(
-        ui,
-        resp.id.with("drag"),
-        resp.enabled() && (resp.hovered() || resp.dragged()),
-    );
-    let press = motion(ui, resp.id.with("press"), resp.is_pointer_button_down_on());
+    let hot = motion(ui, resp.id.with("drag"), resp.enabled() && (over || held));
+    let press = motion(ui, resp.id.with("press"), held);
     let focus = motion(ui, resp.id.with("focus"), resp.has_focus());
     crate::hardware::glow(
         p,
@@ -463,6 +494,7 @@ pub fn slider<T: emath::Numeric>(
     // A three-point transition snapped to whole pixels has only a few
     // poses. Preserve fractional edges through tessellation on every refresh.
     let size = vec2(18., 12.) + vec2(4., 3.) * hot - vec2(2., 1.5) * press;
+    ui.data_mut(|d| d.insert_temp(size_id, size));
     let tint = TEXT
         .lerp_to_gamma(Color32::from_rgb(162, 239, 255), hot)
         .lerp_to_gamma(BLUE, press);
@@ -473,7 +505,9 @@ pub fn slider<T: emath::Numeric>(
     if focus > 0. {
         p.rect_stroke(r, 12, (1., BLUE.gamma_multiply(focus)), StrokeKind::Inside);
     }
-    resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+    if over || held {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
 }
 #[test]
 fn apply_checkmark_keeps_its_space_and_ignores_disabled_clicks() {
@@ -568,9 +602,10 @@ fn slider_thumb_moves_on_subpixel_frames_during_hover_and_release() {
         };
         let outside = pos2(10., 150.);
         let rest = render(0, outside);
+        let track = pos2(160., rest.center().y);
         let mut width = rest.width();
         for i in 1..=70 {
-            let at = if i <= 35 { rest.center() } else { outside };
+            let at = if i <= 35 { rest.center() } else { track };
             let next = render(i, at).width();
             if i <= 33 {
                 assert!(next > width, "stalled on entry frame {i} at {dpi}x");
@@ -581,6 +616,9 @@ fn slider_thumb_moves_on_subpixel_frames_during_hover_and_release() {
             width = next;
         }
         assert_eq!(rest.width(), width);
+        for dx in [-12., 12.] {
+            assert_eq!(render(72, rest.center() + vec2(dx, 0.)).width(), width);
+        }
     }
 }
 
@@ -627,10 +665,23 @@ fn slider_halo_is_inside_parent_clip_at_both_limits() {
             pressed,
             modifiers: Modifiers::NONE,
         };
+        let middle = pos2(rect.center().x, y);
+        // Both sides of the handle, including egui's proximity margin, are inert.
+        for x in [-13., 13.] {
+            let side = middle + vec2(x, 0.);
+            render(vec![Event::PointerMoved(side), button(side, true)]);
+            assert_eq!(render(vec![Event::PointerMoved(right)]).0, 50);
+            render(vec![button(right, false)]);
+        }
         render(vec![Event::PointerMoved(left), button(left, true)]);
+        assert_eq!(render(vec![Event::PointerMoved(right)]).0, 50);
+        render(vec![button(right, false)]);
+        render(vec![Event::PointerMoved(middle), button(middle, true)]);
         assert_eq!(render(vec![Event::PointerMoved(left + vec2(1., 0.))]).0, 0);
         assert_eq!(render(vec![Event::PointerMoved(right)]).0, 100);
         assert_eq!(render(vec![button(right, false)]).0, 100);
+        render(vec![Event::PointerMoved(middle), button(middle, true)]);
+        assert_eq!(render(vec![button(middle, false)]).0, 100);
     }
 }
 pub fn split(ui: &mut Ui, r: Rect, salt: impl std::hash::Hash + std::fmt::Debug) -> Ui {
@@ -821,10 +872,19 @@ pub fn icon(p: &Painter, center: Pos2, k: usize, c: Color32) {
             }
         }
         7 => {
-            rect(-10., -6., 20., 12.);
-            ring(-4., 0., 3.);
-            ring(4., 0., 3.);
-            line(v(-6., 8.), v(5., 8.))
+            // Expansion bracket, cooler, vents and PCIe contacts.
+            line(v(-11., -8.), v(-8., -8.));
+            line(v(-8., -8.), v(-8., 8.));
+            rect(-8., -6., 18., 11.);
+            ring(4., -0.5, 3.);
+            p.circle_filled(v(4., -0.5), 0.9, c);
+            for x in [-5., -2.] {
+                line(v(x, -3.), v(x, 2.));
+            }
+            p.add(Shape::line(
+                vec![v(-4., 5.), v(-4., 8.), v(5., 8.), v(5., 5.)],
+                st,
+            ));
         }
         8 => line(v(-5., 0.), v(5., 0.)),
         9 => rect(-5., -5., 10., 10.),
@@ -858,9 +918,9 @@ pub fn icon(p: &Painter, center: Pos2, k: usize, c: Color32) {
             line(v(0., -9.), v(8., -5.));
         }
         16 => {
-            line(v(0., -7.), v(0., 7.));
-            line(v(-6., -7.), v(6., -7.));
-            line(v(-3., 7.), v(3., 7.));
+            let stroke = Stroke::new(2., c);
+            p.line_segment([v(0., -6.), v(0., 7.)], stroke);
+            p.line_segment([v(-6.5, -6.), v(6.5, -6.)], stroke);
         }
         17 => ring(0., 0., 7.),
         18 => {

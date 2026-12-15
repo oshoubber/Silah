@@ -28,6 +28,7 @@ pub struct Draft {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Start {
+    pub from_tray: bool,
     // The controller can outlive its editor and any unsaved speed preview.
     pub live: Option<State>,
     pub draft: Option<Draft>,
@@ -142,9 +143,15 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
     let mut park = minimized && (armed || demo);
     let receiver = Arc::new(Mutex::new(rx));
     loop {
-        if park && !platform::wait_in_tray(demo) {
-            break;
-        }
+        let owner = if park {
+            match platform::wait_in_tray(demo) {
+                platform::TrayExit::Quit => break,
+                platform::TrayExit::Open(owner) => Some(owner),
+                platform::TrayExit::Unavailable => None,
+            }
+        } else {
+            None
+        };
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg("--panel")
             .creation_flags(0x08000000)
@@ -157,10 +164,15 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
             cmd.arg("--small");
         }
         let mut child = cmd.spawn()?;
+        let from_tray = owner.is_some();
+        if let Some(owner) = owner {
+            owner.hand_off(child.id());
+        }
         let mut input = child.stdin.take().unwrap();
         send(
             &mut input,
             &Start {
+                from_tray,
                 live: live.clone(),
                 draft: draft.take(),
                 blocked,

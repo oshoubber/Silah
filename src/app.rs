@@ -38,6 +38,7 @@ pub struct App {
     updater: updates::Editor,
     tray: Option<Tray>,
     panel: bool,
+    focus_on_show: bool,
     cfg: Settings,
     saved: Settings,
     live: State,
@@ -256,6 +257,7 @@ impl App {
             updater: Default::default(),
             tray,
             panel: start.is_some(),
+            focus_on_show: start.as_ref().is_some_and(|s| s.from_tray),
             saved,
             live,
             before_preview,
@@ -838,6 +840,12 @@ impl eframe::App for App {
         [0.; 4]
     }
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        // eframe shows the window only after its first paint. Once visible,
+        // make a single activation request and respect any later focus change.
+        if self.focus_on_show {
+            self.focus_on_show = !platform::focus_visible_panel(shell::window());
+            ctx.request_repaint();
+        }
         self.clock.refresh(frame);
         // Keep active cooling reachable via the taskbar if Explorer is unavailable.
         if self.armed
@@ -1134,6 +1142,7 @@ mod ui_tests {
     struct Preview {
         app: App,
         ctx: Context,
+        thumb: Option<Pos2>,
     }
     impl Preview {
         fn new() -> Self {
@@ -1145,7 +1154,11 @@ mod ui_tests {
                 ColorImage::filled([1, 1], BLUE),
                 TextureOptions::LINEAR,
             ));
-            Self { app, ctx }
+            Self {
+                app,
+                ctx,
+                thumb: None,
+            }
         }
         fn cycle(&mut self, tab: usize, events: Vec<Event>) {
             let input = RawInput {
@@ -1166,7 +1179,26 @@ mod ui_tests {
                     }
                 });
             });
+            self.thumb = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.round_to_pixels == Some(false) && r.rect.width() <= 22.1 => {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            });
             out.textures_delta.clear();
+        }
+        fn drag(&mut self, tab: usize, start: Pos2, end: Pos2) {
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.cycle(tab, vec![]);
+            self.cycle(tab, vec![Event::PointerMoved(start), button(start, true)]);
+            self.cycle(tab, vec![Event::PointerMoved(start.lerp(end, 0.2))]);
+            self.cycle(tab, vec![Event::PointerMoved(end)]);
+            self.cycle(tab, vec![button(end, false)]);
         }
         fn click(&mut self, tab: usize, x: f32, y: f32) {
             self.cycle(tab, vec![]);
@@ -1416,6 +1448,9 @@ mod ui_tests {
         assert_eq!(p.app.cfg.state.fan_assignments[PUMP].mode, 1);
         assert_eq!(p.app.saved.state.fan_assignments[PUMP].mode, 2);
         p.click(1, 1055., 315.);
+        assert_eq!(p.app.cfg.state.fan_assignments[PUMP].static_duty, 45.);
+        let thumb = p.thumb.expect("pump speed handle");
+        p.drag(1, thumb, thumb + vec2(160., 0.));
         assert!(p.app.cfg.state.fan_assignments[PUMP].static_duty > 60.);
         p.click(2, 916., 164.);
         assert_eq!(p.app.cfg.state.lighting_assignments[RING].effect, 1);
@@ -1482,6 +1517,7 @@ mod ui_tests {
         };
         p.app.apply_speed(RAD);
         let start = Start {
+            from_tray: true,
             live: Some(p.app.live.clone()),
             blocked: false,
             draft: Some(Draft {
@@ -1496,6 +1532,7 @@ mod ui_tests {
             Some(serde_json::from_slice(&serde_json::to_vec(&start).unwrap()).unwrap()),
         );
         reopened.panel = false;
+        assert!(reopened.focus_on_show);
         assert_eq!(reopened.live.radiator.static_duty, 90.);
         assert_eq!(reopened.saved, saved);
         reopened.restore();
@@ -1696,18 +1733,63 @@ mod ui_tests {
         let mut p = Preview::new();
         let start = pos2(97., 212.);
         let end = pos2(97., 314.);
-        p.cycle(3, vec![]);
-        let button = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        p.cycle(3, vec![Event::PointerMoved(start), button(start, true)]);
-        p.cycle(3, vec![Event::PointerMoved(start + vec2(0., 14.))]);
-        p.cycle(3, vec![Event::PointerMoved(end)]);
-        p.cycle(3, vec![button(end, false)]);
+        p.drag(3, start, end);
         assert_eq!(p.app.cfg.state.display_composition.layers[0].kind, 1);
+    }
+    #[test]
+    fn group_headers_fold_drag_and_move_the_entire_group() {
+        let mut p = Preview::new();
+        for (i, l) in p
+            .app
+            .cfg
+            .state
+            .display_composition
+            .layers
+            .iter_mut()
+            .enumerate()
+        {
+            l.name = i.to_string();
+            l.group_name = Some(format!("Group {}", 1 + i / 2));
+        }
+        let order = |p: &Preview| {
+            p.app
+                .cfg
+                .state
+                .display_composition
+                .layers
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<String>()
+        };
+        p.click(3, 97., 207.);
+        assert_eq!(order(&p), "012345");
+        p.click(3, 97., 635.);
+        assert_eq!(order(&p), "230145");
+        p.click(3, 36., 635.);
+        assert_eq!(order(&p), "012345");
+        p.drag(3, pos2(97., 207.), pos2(97., 323.));
+        assert_eq!(order(&p), "230145");
+        p.cycle(
+            3,
+            vec![Event::Key {
+                key: Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(order(&p), "012345");
+        p.click(3, 97., 207.);
+        p.click(3, 97., 247.);
+        p.click(3, 97., 635.);
+        assert_eq!(order(&p), "102345");
+        // An expanded group can move past a second expanded group without
+        // splitting either group or reversing the children. Undo restores it.
+        p.drag(3, pos2(97., 207.), pos2(97., 394.));
+        assert_eq!(order(&p), "231045");
+        p.click(3, 815., 144.);
+        assert_eq!(order(&p), "102345");
     }
     #[test]
     fn layer_actions_select_duplicate_and_undo() {
