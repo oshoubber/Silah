@@ -41,7 +41,6 @@ pub struct Studio {
     baseline: Option<Scene>,
     last_drag: bool,
     last_zoom: Option<(usize, f64)>,
-    single_side: Option<(usize, u8)>,
     textures: BTreeMap<String, Option<TextureHandle>>,
     players: BTreeMap<String, playback::Player>,
     pending: Option<Preview>,
@@ -316,16 +315,6 @@ fn layer_menu(ui: &mut Ui) -> Option<u8> {
     picked
 }
 impl Studio {
-    fn place_media(&mut self, scene: &mut Scene, index: usize, target: u8) {
-        // A label or a shape on the other side is not a replacement background.
-        // Keep one continuous crop when moving the only media off that side.
-        let leaves_blank = target != 0
-            && !scene.layers.iter().enumerate().any(|(i, l)| {
-                i != index && l.kind == 7 && l.media_region != target && l.path().is_some()
-            });
-        self.single_side = leaves_blank.then_some((index, target));
-        scene.layers[index].media_region = if leaves_blank { 0 } else { target };
-    }
     pub fn select_first(&mut self) {
         self.selection.insert(1);
     }
@@ -653,33 +642,15 @@ impl Studio {
         } else {
             ui.spacing_mut().text_edit_width = ui.available_width() - 12.;
             sub(ui, "Layer name");
-            ui.text_edit_singleline(&mut scene.layers[i].name);
-            if scene.layers[i].kind == 7 {
+            let l = &mut scene.layers[i];
+            ui.text_edit_singleline(&mut l.name);
+            if l.kind == 7 {
                 section(ui, "Placement");
-                let mut requested = scene.layers[i].media_region;
-                segments(ui, &mut requested, &["Both", "Front", "Curve"]);
-                if requested != scene.layers[i].media_region {
-                    self.place_media(scene, i, requested);
+                let previous = l.media_region;
+                segments(ui, &mut l.media_region, &["Both", "Front", "Curve"]);
+                if l.media_region != previous {
                     ui.ctx().request_repaint();
                 }
-                if let Some((index, side)) = self.single_side
-                    && index == i
-                    && scene.layers[i].media_region == 0
-                {
-                    let (kept, only) = if side == 2 {
-                        ("Keeping Front visible.", "Use Curve only")
-                    } else {
-                        ("Keeping Curve visible.", "Use Front only")
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        sub(ui, kept);
-                        if ui.link(only).clicked() {
-                            scene.layers[i].media_region = side;
-                            self.single_side = None;
-                        }
-                    });
-                }
-                let l = &mut scene.layers[i];
                 slider(ui, "Zoom", &mut l.media_zoom, 1.0..=20., 0.01, "");
                 let mut offset = [l.media_offset_x, l.media_offset_y];
                 if !l.media_free_pan
@@ -695,8 +666,22 @@ impl Studio {
                     l.media_free_pan = true;
                     [l.media_offset_x, l.media_offset_y] = offset;
                 }
+                ui.horizontal_wrapped(|ui| {
+                    if button(ui, "Center")
+                        .on_hover_text("Center without changing zoom")
+                        .clicked()
+                    {
+                        center_media(l);
+                    }
+                    if button(ui, "Reset")
+                        .on_hover_text("Reset crop and zoom")
+                        .clicked()
+                    {
+                        l.media_zoom = 1.;
+                        center_media(l);
+                    }
+                });
             } else {
-                let l = &mut scene.layers[i];
                 if l.kind == 0 {
                     sub(ui, "Text");
                     ui.text_edit_singleline(&mut l.text);
@@ -734,40 +719,6 @@ impl Studio {
                             [ui.available_width(), 27.],
                             DragValue::new(v).range(lo..=hi).max_decimals(0),
                         );
-                    }
-                });
-            }
-            let l = &mut scene.layers[i];
-            if matches!(l.kind, 6 | 7) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().button_padding.x =
-                        if ui.available_width() < 230. { 5. } else { 9. };
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    if l.kind == 7 {
-                        if button(ui, "Center")
-                            .on_hover_text("Center without changing zoom")
-                            .clicked()
-                        {
-                            center_media(l);
-                        }
-                        if button(ui, "Reset")
-                            .on_hover_text("Reset crop and zoom")
-                            .clicked()
-                        {
-                            l.media_zoom = 1.;
-                            center_media(l);
-                        }
-                    }
-                    if button(ui, "Replace file").clicked()
-                        && let Some(f) = platform::browse()
-                    {
-                        let path = Some(f.to_string_lossy().into_owned());
-                        if l.kind == 7 {
-                            l.media_path = path;
-                        } else {
-                            l.svg_path = path;
-                        }
-                        self.clear_textures();
                     }
                 });
             }
@@ -1058,13 +1009,6 @@ impl Studio {
                 },
             );
         });
-        if self.single_side.is_some_and(|(i, _)| {
-            self.selection.len() != 1
-                || !self.selection.contains(&i)
-                || before.layers.len() != scene.layers.len()
-        }) {
-            self.single_side = None;
-        }
         let props = ScrollArea::vertical()
             .id_salt(("props", self.selection.first().copied()))
             .auto_shrink([false, false])
@@ -1303,28 +1247,56 @@ mod tests {
         }
     }
     #[test]
-    fn curve_button_offers_a_deliberate_single_side_override() {
+    fn placement_moves_the_same_texture_in_one_click_even_onto_an_occupied_side() {
         let ctx = Context::default();
         theme(&ctx);
         let mut studio = Studio::default();
         studio.selection.insert(0);
-        let mut scene = Scene::default();
-        scene.layers.push(Layer {
+        let media = Layer {
             kind: 7,
             media_region: 1,
             media_path: Some("front.mp4".into()),
+            media_zoom: 1.36,
+            media_offset_x: 0.04,
+            media_offset_y: -0.16,
             ..Default::default()
-        });
-        let mut render = |events, label: &str| {
+        };
+        let tex = ctx.load_texture(
+            "video",
+            ColorImage::filled([16, 16], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        let id = tex.id();
+        studio.textures.insert(key(&media), Some(tex));
+        let mut scene = Scene::default();
+        scene.layers.push(media.clone());
+        let mut render = |scene: &mut Scene, events, label: &str| {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(270., 610.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 610.))),
                 events,
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                CentralPanel::no_frame().show(ui, |ui| studio.inspector(ui, &mut scene));
+                CentralPanel::no_frame().show(ui, |ui| {
+                    let props = Rect::from_min_size(pos2(1160., 0.), vec2(270., 610.));
+                    studio.inspector(&mut split(ui, props, "inspector"), scene);
+                    let canvas = Rect::from_min_size(Pos2::ZERO, vec2(1144., 540.));
+                    studio.canvas(
+                        &mut split(ui, canvas, "canvas"),
+                        scene,
+                        &Snapshot::default(),
+                    );
+                });
             });
             out.textures_delta.clear();
+            let bounds = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()),
+                    _ => None,
+                })
+                .expect("selected media must still be painted");
             let target = out
                 .shapes
                 .iter()
@@ -1336,7 +1308,7 @@ mod tests {
                     _ => None,
                 })
                 .expect("missing placement control");
-            (target, scene.layers[0].media_region)
+            (target, bounds)
         };
         let click = |pos| {
             vec![
@@ -1355,48 +1327,30 @@ mod tests {
                 },
             ]
         };
-        let (curve, _) = render(vec![], "Curve");
-        let (only, placement) = render(click(curve), "Use Curve only");
-        assert_eq!(placement, 0);
-        assert_eq!(render(click(only), "Curve").1, 2);
-    }
-    #[test]
-    fn moving_front_video_to_occupied_curve_keeps_front_filled() {
-        let mut studio = Studio::default();
-        let mut scene = Scene::default();
-        let front = Layer {
-            kind: 7,
-            media_path: Some("front.mp4".into()),
-            media_region: 1,
-            media_zoom: 1.36,
-            media_offset_x: 0.04,
-            media_offset_y: -0.16,
-            ..Default::default()
-        };
-        let curve = Layer {
-            media_path: Some("side.gif".into()),
-            media_region: 2,
-            ..front.clone()
-        };
-        scene.layers = vec![Layer::default(), curve.clone(), front.clone()];
-        studio.place_media(&mut scene, 2, 2);
-        assert_eq!(
-            scene.layers[2],
-            Layer {
-                media_region: 0,
-                ..front
+        let (mut target, _) = render(&mut scene, vec![], "Curve");
+        for occupied in [false, true] {
+            if occupied {
+                scene.layers.push(Layer {
+                    media_region: 2,
+                    media_path: Some("side.gif".into()),
+                    ..media.clone()
+                });
             }
-        );
-        assert_eq!(scene.layers[2].region(), (0, 2288));
-        assert_eq!(scene.layers[1], curve);
-        assert_eq!(studio.single_side, Some((2, 2)));
-        // Returning to the split is valid because the side GIF covers Curve.
-        studio.place_media(&mut scene, 2, 1);
-        assert_eq!(scene.layers[2].region(), (0, 1504));
-        assert_eq!(studio.single_side, None);
-        studio.place_media(&mut scene, 1, 1);
-        assert_eq!(scene.layers[1].region(), (0, 2288));
-        assert_eq!(studio.single_side, Some((1, 1)));
+            let mut expected = scene.clone();
+            // At half scale the seam is at 752, and the right edge is at 1144.
+            for (region, next, left, right) in [
+                (2, "Both", 752., 1144.),
+                (0, "Front", 0., 1144.),
+                (1, "Curve", 0., 752.),
+            ] {
+                let (button, bounds) = render(&mut scene, click(target), next);
+                target = button;
+                expected.layers[0].media_region = region;
+                assert_eq!(scene, expected);
+                assert!((bounds.left() - left).abs() < 0.01);
+                assert!((bounds.right() - right).abs() < 0.01);
+            }
+        }
     }
     #[test]
     fn wheel_scales_labels_and_keeps_shape_centers_fixed() {

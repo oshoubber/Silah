@@ -235,6 +235,35 @@ impl Transform {
     }
 }
 #[test]
+fn placement_covers_the_selected_oled_region_with_one_continuous_crop() {
+    // A left-to-right ramp would restart at the seam if Both repeated the video.
+    let mut src = Pixels::default();
+    src.rgba(&RgbaImage::from_fn(64, 32, |x, _| {
+        let v = 32 + x as u8 * 3;
+        image::Rgba([v, v, v, 255])
+    }));
+    for (media_region, start, end) in [(1, 0, 1504), (2, 1504, 2288), (0, 0, 2288)] {
+        let layer = Layer {
+            kind: 7,
+            media_region,
+            ..Default::default()
+        };
+        let mut dst = Pixels::canvas();
+        Transform::new(&layer, 64, 32, 0).replace(&src, &mut dst.data);
+        let mut previous = 16;
+        for (x, column) in dst.data[..AREA].as_chunks::<ROW>().0.iter().enumerate() {
+            let y = column[ROW / 2];
+            if (start..end).contains(&x) {
+                assert!(y > 16 && y >= previous, "placement {media_region} at {x}");
+                previous = y;
+            } else {
+                assert_eq!(y, 16, "placement {media_region} at {x}");
+            }
+        }
+        assert!(previous > 120);
+    }
+}
+#[test]
 fn free_pan_leaves_uncovered_pixels_alone_on_both_planes() {
     let mut src = Pixels::default();
     src.rgba(&RgbaImage::from_pixel(
