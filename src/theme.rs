@@ -178,33 +178,22 @@ pub fn primary(ui: &mut Ui, name: &str) -> Response {
     action(ui, name, true, true)
 }
 pub fn apply_button(ui: &mut Ui, enabled: bool) -> Response {
-    let backing = ui.painter().add(Shape::Noop);
-    let res = ui.add_enabled(
-        enabled,
-        Button::new("")
-            .min_size(Vec2::splat(35.))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE),
-    );
-    res.widget_info(|| WidgetInfo::labeled(Role::Button, res.enabled(), "Apply"));
-    let on = action_surface(ui, &res, "Apply", true, backing);
-    let center = res.rect.center();
-    let tint = DIM.gamma_multiply(0.58).lerp_to_gamma(BLUE, on);
-    ui.painter().add(Shape::line(
-        vec![
-            center + vec2(-7., 0.),
-            center + vec2(-2., 5.),
-            center + vec2(7., -5.),
-        ],
-        Stroke::new(2., tint),
-    ));
-    res.on_hover_cursor(if enabled {
-        CursorIcon::PointingHand
-    } else {
-        CursorIcon::Default
+    labeled_action(ui, enabled, "Apply", |p, at, color| {
+        p.add(Shape::line(
+            vec![at + vec2(-7., 0.), at + vec2(-2., 5.), at + vec2(7., -5.)],
+            Stroke::new(2., color),
+        ));
     })
 }
 pub fn save_button(ui: &mut Ui, enabled: bool) -> Response {
+    labeled_action(ui, enabled, "Save", |p, at, color| icon(p, at, 22, color))
+}
+fn labeled_action(
+    ui: &mut Ui,
+    enabled: bool,
+    name: &str,
+    glyph: impl FnOnce(&Painter, Pos2, Color32),
+) -> Response {
     let backing = ui.painter().add(Shape::Noop);
     let res = ui.add_enabled(
         enabled,
@@ -213,12 +202,18 @@ pub fn save_button(ui: &mut Ui, enabled: bool) -> Response {
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE),
     );
-    res.widget_info(|| WidgetInfo::labeled(Role::Button, res.enabled(), "Save"));
-    let on = action_surface(ui, &res, "Save", true, backing);
+    res.widget_info(|| WidgetInfo::labeled(Role::Button, res.enabled(), name));
+    let on = action_surface(ui, &res, name, true, backing);
     let color = DIM.gamma_multiply(0.68).lerp_to_gamma(BLUE, on);
     let center = res.rect.center();
-    icon(ui.painter(), center - vec2(21., 0.), 22, color);
-    label(ui, center - vec2(5., 0.), "Save", 14., color);
+    let label = ui.painter().layout_no_wrap(name.into(), bold(14.), color);
+    let left = center.x - (label.size().x + 24.) * 0.5;
+    glyph(ui.painter(), pos2(left + 8., center.y), color);
+    ui.painter().galley(
+        pos2(left + 24., center.y - label.size().y * 0.5),
+        label,
+        color,
+    );
     res.on_hover_cursor(if enabled {
         CursorIcon::PointingHand
     } else {

@@ -228,9 +228,10 @@ impl Reader {
         let url = HSTRING::from(path.as_os_str());
         unsafe {
             let mut attr = None;
-            MFCreateAttributes(&mut attr, 2)?;
+            MFCreateAttributes(&mut attr, 1)?;
             let attr = attr.unwrap();
-            attr.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            // File playback needs the decoder's presentation reorder buffer
+            // for H.264 B-frames, especially at the start of short loops.
             attr.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
             let inner = MFCreateSourceReaderFromURL(&url, &attr)?;
             inner.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;

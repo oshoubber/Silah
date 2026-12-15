@@ -85,7 +85,7 @@ fn speed_heading(ui: &mut Ui, id: &str, draft: &State, live: &State, enabled: bo
             };
             let pending = !draft.same_speed(live, id);
             clicked = apply_button(ui, enabled && pending)
-                .on_hover_text(format!("Apply  ·  {hint}"))
+                .on_hover_text(hint)
                 .on_disabled_hover_text(if enabled {
                     "No speed changes to apply"
                 } else {

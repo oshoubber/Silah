@@ -24,6 +24,7 @@ mod devices;
 mod feedback;
 mod pacing;
 mod preferences;
+mod presets;
 mod updates;
 const TABS: [&str; 5] = ["Dashboard", "Cooling", "Lighting", "Display", "Settings"];
 
@@ -56,6 +57,7 @@ pub struct App {
     fan: String,
     light: String,
     studio: Studio,
+    presets: presets::Picker,
     profile_name: String,
     delete: bool,
     history: dashboard::History,
@@ -275,6 +277,7 @@ impl App {
             fan,
             light: String::new(),
             studio: Studio::default(),
+            presets: Default::default(),
             profile_name,
             delete: false,
             history: dashboard::History::default(),
@@ -367,6 +370,7 @@ impl App {
     }
     fn save_changes(&mut self, ctx: &Context) {
         let mut next = self.cfg.clone();
+        next.normalize_presets();
         let message = if let Some(i) = self.active_index() {
             next.profiles[i].state = next.state.clone();
             format!("Saved {}", next.profiles[i].name)
@@ -406,6 +410,7 @@ impl App {
             .profile_edits
             .remove(&next.profiles[i].id)
             .unwrap_or(next.state);
+        self.cfg.normalize_presets();
         self.studio.reset();
         self.rename.clear();
         self.status.flash(message);
@@ -434,7 +439,19 @@ impl App {
         let mut display_only;
         let next = if mode == Commit::Display {
             display_only = self.saved.clone();
+            display_only
+                .display_presets
+                .clone_from(&next.display_presets);
+            display_only
+                .state
+                .display_preset_id
+                .clone_from(&next.state.display_preset_id);
+            display_only
+                .state
+                .custom_display
+                .clone_from(&next.state.custom_display);
             display_only.state.display_composition = next.state.display_composition.clone();
+            display_only.normalize_presets();
             display_only.state.screen_brightness = next.state.screen_brightness;
             display_only.state.display_enabled = next.state.display_enabled;
             &display_only
@@ -596,6 +613,9 @@ impl App {
             TABS[self.tab]
         };
         p.text(pos2(29., 107.), Align2::LEFT_CENTER, title, bold(26.), TEXT);
+        if self.tab == 3 {
+            self.preset_picker(ui);
+        }
         let mut top = split(
             ui,
             Rect::from_min_max(pos2(right - 540., 85.), pos2(right - 29., 129.)),
@@ -937,6 +957,9 @@ impl eframe::App for App {
             // Display and Settings have independently scrolling side panels.
             // Keep the canvas fixed so a wheel gesture can't move the whole page.
             let tab = self.tab;
+            if tab != 3 {
+                self.studio.stop_playback();
+            }
             let mut content = |ui: &mut Ui| match tab {
                 0 => self.dashboard(ui),
                 1 | 2 => self.devices(ui, tab == 2),
@@ -953,6 +976,9 @@ impl eframe::App for App {
                         self.status.error(error);
                     }
                     jog = hold;
+                    if send {
+                        self.cfg.normalize_presets();
+                    }
                     if send
                         && self.commit(ui.ctx(), &self.cfg.clone(), Commit::Display)
                         && !self.demo
@@ -1670,6 +1696,7 @@ mod ui_tests {
                             name,
                             "P28 fans"
                                 | "Identify"
+                                | "Apply"
                                 | "Fixed speed"
                                 | "Temperature curve"
                                 | "SYS_FAN1"
@@ -1691,10 +1718,11 @@ mod ui_tests {
             assert!(
                 !labels
                     .iter()
-                    .any(|s| s.contains("Not applied") || *s == "Session only" || *s == "Apply")
+                    .any(|s| s.contains("Not applied") || *s == "Session only")
             );
             for label in [
                 "P28 fans",
+                "Apply",
                 "770   /   1094 RPM",
                 "Fixed speed",
                 "Temperature curve",

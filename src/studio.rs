@@ -1,6 +1,7 @@
 use crate::model::Scene;
 use crate::{media, model::*, platform, theme::*};
 use eframe::egui::*;
+mod playback;
 mod stack;
 mod typeface;
 use std::{
@@ -42,6 +43,7 @@ pub struct Studio {
     last_zoom: Option<(usize, f64)>,
     single_side: Option<(usize, u8)>,
     textures: BTreeMap<String, Option<TextureHandle>>,
+    players: BTreeMap<String, playback::Player>,
     pending: Option<Preview>,
     typeface: typeface::Picker,
     labels: BTreeMap<usize, typeface::Preview>,
@@ -184,7 +186,7 @@ fn layer_icon(kind: u8) -> usize {
         .unwrap_or(19)
 }
 
-fn menu_frame() -> Frame {
+pub(crate) fn menu_frame() -> Frame {
     Frame::new()
         .fill(Color32::from_rgb(22, 35, 43))
         .stroke((1., Color32::from_rgba_unmultiplied(138, 214, 238, 92)))
@@ -334,6 +336,7 @@ impl Studio {
         };
     }
     pub fn clear_textures(&mut self) {
+        self.stop_playback();
         self.textures.clear();
         self.labels.clear();
         self.pending = None;
@@ -414,7 +417,7 @@ impl Studio {
                             None
                         }
                     };
-                    self.textures.insert(key(&l), texture);
+                    self.textures.entry(key(&l)).or_insert(texture);
                     self.pending = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
@@ -430,11 +433,11 @@ impl Studio {
                 .iter()
                 .any(|l| l.path().is_some() && key(l) == *k)
         });
-        if let Some(l) = scene
-            .layers
-            .iter()
-            .find(|l| l.path().is_some() && !self.textures.contains_key(&key(l)))
-        {
+        if let Some(l) = scene.layers.iter().find(|l| {
+            l.path().is_some()
+                && !self.players.contains_key(&key(l))
+                && !self.textures.contains_key(&key(l))
+        }) {
             let l = l.clone();
             let (tx, rx) = channel();
             self.pending = Some(rx);
@@ -912,6 +915,7 @@ impl Studio {
                 );
             }
         }
+        self.animate(ui.ctx(), scene, status);
         self.thumbnails(ui.ctx(), scene, status);
         sub(&mut layers, "Drag to reorder   ·   Ctrl to select");
         let list = layers.available_rect_before_wrap();
@@ -1026,8 +1030,6 @@ impl Studio {
                             } else {
                                 "Drag to move"
                             }
-                        } else if scene.layers.iter().any(Layer::animated) {
-                            "First frame   ·   Scroll to zoom"
                         } else if scene.layers.iter().any(|l| l.kind == 7) {
                             "Scroll to zoom   ·   Drag to pan"
                         } else {
@@ -1597,6 +1599,17 @@ mod tests {
                 ..Default::default()
             };
             let frame = media::thumbnail(&l).unwrap();
+            // The editor must present changing frames, then rewind in place.
+            let mut samples = Vec::new();
+            media::preview_frames(&file, |pts, image| {
+                samples.push((pts, image));
+                samples.len() < 9
+            })
+            .unwrap();
+            assert_eq!(samples.len(), 9);
+            assert!(samples.windows(2).all(|frames| frames[0].0 < frames[1].0));
+            assert_ne!(samples[0].1, samples[1].1);
+            assert_eq!(samples[0].1, samples[4].1);
             let tex = ctx.load_texture(
                 "media",
                 ColorImage::from_rgba_unmultiplied(

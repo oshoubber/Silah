@@ -32,7 +32,80 @@ pub(super) fn preview(path: &Path) -> io::Result<image::DynamicImage> {
         reader.width,
         reader.height,
         reader.rotation,
+        reader.width.max(reader.height),
     )))
+}
+
+// Stream uncropped frames with the source presentation time. The editor
+// controls pacing and cancels by returning false, including on a long loop.
+pub(crate) fn preview_frames(
+    path: &Path,
+    mut emit: impl FnMut(std::time::Duration, RgbaImage) -> bool,
+) -> io::Result<()> {
+    const EDGE: usize = 960;
+    let timestamp = |ticks: u64| std::time::Duration::from_nanos(ticks.saturating_mul(100));
+    let mut base: u64 = 0;
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+    {
+        loop {
+            let mut count = 0;
+            for frame in gif_frames(path)? {
+                let frame = frame.map_err(io::Error::other)?;
+                let (n, d) = frame.delay().numer_denom_ms();
+                let delay = u64::from(n) * 10_000 / u64::from(d);
+                let image = frame.into_buffer();
+                let longest = image.width().max(image.height());
+                let image = if longest > EDGE as u32 {
+                    let size = |n: u32| ((n * EDGE as u32 + longest / 2) / longest).max(1);
+                    imageops::resize(
+                        &image,
+                        size(image.width()),
+                        size(image.height()),
+                        imageops::FilterType::Nearest,
+                    )
+                } else {
+                    image
+                };
+                if !emit(timestamp(base), image) {
+                    return Ok(());
+                }
+                base += if delay < 200_000 { 1_000_000 } else { delay };
+                count += 1;
+            }
+            match count {
+                0 => return Err(io::Error::other("Empty GIF")),
+                1 => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+    let session = Session::open()?;
+    let mut reader = Reader::open(&session, path).map_err(|e| video_error(path, e))?;
+    let mut frame = Pixels::default();
+    loop {
+        let mut last = None;
+        let mut count = 0;
+        while let Some((pts, sample)) = reader.next()? {
+            if last.is_some_and(|t| t >= pts) {
+                continue;
+            }
+            reader.copy(&sample, &mut frame.data)?;
+            let image = frame.rgb(reader.width, reader.height, reader.rotation, EDGE);
+            if !emit(timestamp(base.saturating_add(pts)), image) {
+                return Ok(());
+            }
+            last = Some(pts);
+            count += 1;
+        }
+        let last = last.ok_or_else(|| io::Error::other("No video frame to preview"))?;
+        if count == 1 {
+            return Ok(());
+        }
+        base = base.saturating_add(reader.duration.max(last.saturating_add(1)));
+        reader.rewind()?;
+    }
 }
 
 fn video_error(path: &Path, err: io::Error) -> io::Error {

@@ -55,9 +55,14 @@ impl Pixels {
         }
     }
 
-    pub fn rgb(&self, width: usize, height: usize, rotation: u32) -> RgbaImage {
-        let image = RgbaImage::from_fn(width as u32, height as u32, |x, y| {
-            let (x, y) = (x as usize, y as usize);
+    pub fn rgb(&self, width: usize, height: usize, rotation: u32, limit: usize) -> RgbaImage {
+        // Sample the decoder's NV12 buffer directly at canvas resolution.
+        let longest = width.max(height).max(limit);
+        let w = ((width * limit + longest / 2) / longest).max(1);
+        let h = ((height * limit + longest / 2) / longest).max(1);
+        let image = RgbaImage::from_fn(w as u32, h as u32, |x, y| {
+            let x = (x as usize * width + width / 2) / w;
+            let y = (y as usize * height + height / 2) / h;
             let offset = width * height + (y / 2) * width + (x & !1);
             let luma = 298 * (i32::from(self.data[y * width + x]) - 16);
             let u = i32::from(self.data[offset]) - 128;

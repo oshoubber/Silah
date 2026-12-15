@@ -107,10 +107,18 @@ pub const KINDS: [&str; 9] = [
 #[serde(default, rename_all = "PascalCase")]
 pub struct Settings {
     pub profiles: Vec<Profile>,
+    pub display_presets: Vec<DisplayPreset>,
     pub active_profile_id: Option<String>,
     pub disable_l_connect_on_startup: bool,
     #[serde(flatten)]
     pub state: State,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct DisplayPreset {
+    pub id: String,
+    pub name: String,
+    pub scene: Scene,
 }
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]
@@ -133,6 +141,8 @@ pub struct State {
     pub screen_brightness: u8,
     pub display_enabled: bool,
     pub display_composition: Scene,
+    pub display_preset_id: Option<String>,
+    pub custom_display: Option<Scene>,
     pub curve: Vec<Point>,
     pub poll_interval_ms: u64,
     pub hysteresis_celsius: f32,
@@ -151,6 +161,8 @@ impl Default for State {
             screen_brightness: 80,
             display_enabled: true,
             display_composition: Scene::default(),
+            display_preset_id: None,
+            custom_display: None,
             curve: balanced(),
             poll_interval_ms: 2000,
             hysteresis_celsius: 0.5,
@@ -449,6 +461,86 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
     prune(&mut root);
     serde_json::from_value(root).ok()
 }
+impl Scene {
+    fn normalize(&mut self) {
+        if self.layers.iter().all(|l| l.kind != 7)
+            && let Some(path) = self.background_path.take().filter(|p| !p.is_empty())
+        {
+            self.layers.push(Layer {
+                kind: 7,
+                name: "Background".into(),
+                media_path: Some(path),
+                media_region: self.crop_preset,
+                media_zoom: self.image_zoom as f64,
+                media_offset_x: self.image_offset_x as f64,
+                media_offset_y: self.image_offset_y as f64,
+                ..Default::default()
+            });
+        }
+        for l in &mut self.layers {
+            l.width = l.width.clamp(1., 4576.);
+            l.height = l.height.clamp(1., 2160.);
+            l.font_size = l.font_size.clamp(4., 600.);
+            l.media_zoom = l.media_zoom.clamp(1., 20.);
+        }
+    }
+}
+impl Settings {
+    // Presets are snapshots shared across profiles. Edits on the canvas
+    // become a custom layout without changing any other profile.
+    pub fn selected_preset(&self) -> Option<usize> {
+        self.display_presets.iter().position(|p| {
+            Some(&p.id) == self.state.display_preset_id.as_ref()
+                && p.scene == self.state.display_composition
+        })
+    }
+
+    pub fn normalize_presets(&mut self) {
+        for s in
+            std::iter::once(&mut self.state).chain(self.profiles.iter_mut().map(|p| &mut p.state))
+        {
+            if let Some(id) = &s.display_preset_id
+                && !self
+                    .display_presets
+                    .iter()
+                    .any(|p| p.id == *id && p.scene == s.display_composition)
+            {
+                s.display_preset_id = None;
+            }
+        }
+    }
+
+    pub fn select_preset(&mut self, index: Option<usize>) {
+        let custom = self.selected_preset().is_none();
+        let state = &mut self.state;
+        if let Some(i) = index {
+            let preset = &self.display_presets[i];
+            let previous = std::mem::replace(&mut state.display_composition, preset.scene.clone());
+            if custom {
+                state.custom_display = Some(previous);
+            }
+            state.display_preset_id = Some(preset.id.clone());
+        } else if let Some(scene) = state.custom_display.take() {
+            state.display_preset_id = None;
+            state.display_composition = scene;
+        }
+    }
+
+    pub fn create_preset(&mut self, name: String) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let id = format!("{stamp:x}");
+        self.state.display_preset_id = Some(id.clone());
+        self.display_presets.push(DisplayPreset {
+            id,
+            name,
+            scene: self.state.display_composition.clone(),
+        });
+    }
+}
+
 pub fn load(dir: &Path) -> (Settings, String) {
     for (name, note) in [
         ("rust.json", ""),
@@ -463,33 +555,20 @@ pub fn load(dir: &Path) -> (Settings, String) {
             for s in
                 std::iter::once(&mut cfg.state).chain(cfg.profiles.iter_mut().map(|p| &mut p.state))
             {
-                let scene = &mut s.display_composition;
-                if scene.layers.iter().all(|l| l.kind != 7)
-                    && let Some(path) = scene.background_path.take().filter(|p| !p.is_empty())
-                {
-                    scene.layers.push(Layer {
-                        kind: 7,
-                        name: "Background".into(),
-                        media_path: Some(path),
-                        media_region: scene.crop_preset,
-                        media_zoom: scene.image_zoom as f64,
-                        media_offset_x: scene.image_offset_x as f64,
-                        media_offset_y: scene.image_offset_y as f64,
-                        ..Default::default()
-                    });
-                }
                 s.curve
                     .sort_by(|a, b| a.temperature.total_cmp(&b.temperature));
                 if s.curve.len() < 2 {
                     s.curve = balanced()
                 }
-                for l in &mut s.display_composition.layers {
-                    l.width = l.width.clamp(1., 4576.);
-                    l.height = l.height.clamp(1., 2160.);
-                    l.font_size = l.font_size.clamp(4., 600.);
-                    l.media_zoom = l.media_zoom.clamp(1., 20.);
+                s.display_composition.normalize();
+                if let Some(scene) = &mut s.custom_display {
+                    scene.normalize();
                 }
             }
+            for preset in &mut cfg.display_presets {
+                preset.scene.normalize();
+            }
+            cfg.normalize_presets();
             return (cfg, note.into());
         }
     }

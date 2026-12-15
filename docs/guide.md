@@ -36,7 +36,7 @@ Open **Settings → About Silah** to check now or turn off daily checks. If Wind
 
 The graph shows temperature in °C along the bottom and target speed in percent on the left. Hover over a point or drag it to see both values. The green line marks the current temperature.
 
-Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. Click the **Apply** checkmark in the same panel to try the selected speed immediately. **Save** writes the profile for future launches and profile switches. **Revert** undoes an unsaved trial. The checkmark stays gray until the speed settings differ from the current selection. The Fan control switch affects all assigned outputs. The curve is shared. Select the temperature source for each output separately. Drag curve points or right-click to enter a value or remove a point.
+Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. Click **Apply** in the same panel to try the selected speed immediately. **Save** writes the profile for future launches and profile switches. **Revert** undoes an unsaved trial. The button stays gray until the speed settings differ from the current selection. The Fan control switch affects all assigned outputs. The curve is shared. Select the temperature source for each output separately. Drag curve points or right-click to enter a value or remove a point.
 
 - **Identify** runs an eligible fan output at full speed for five seconds. This excludes the pump.
 - **Rename** edits the name in the device header. Press Enter or click **Done** to finish, or Escape to cancel.
@@ -68,13 +68,15 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 
 ## Display studio
 
+- Open **Preset → Save as preset** to name a layout. Choose a preset to switch the canvas, then click **Save** to remember the choice with the current profile. All profiles share the list. Brightness and display power stay with each profile.
+- Editing a preset makes a **Custom** copy. Save it under a new name to keep both versions. Deleting a preset leaves its layouts in the profiles that used it. Keep linked media files in place.
 - Drop media onto the canvas or choose **Add layer**. Drag layers to move them or use the lower-right handle to resize them. Drag rows in **Layers** to change the stacking order.
 - For text, clocks and live readings, open **Typeface** to search installed Windows font families. Use ↑ and ↓ to preview each font on the selected layer. Click or press Enter to keep it, or Escape to cancel. Reopen the list after installing a font.
 - Ctrl-click to select multiple layers. Click a grouped item once for the group, then again for the individual member. Click a group heading to select it and collapse or expand its layers. Drag the heading or use the up and down arrows to move the whole group. Folding a group leaves the OLED unchanged.
 - Choose **Both** for one continuous crop across Front and Curve. If choosing one side would leave the other empty, Silah keeps **Both** selected. Use **Use Front only** or **Use Curve only** in the Inspector to leave the other side empty intentionally.
-- Scroll over selected media to zoom from 1× to 20× around the pointer. Drag to pan even at 1×. **Center** preserves zoom and **Reset** restores the original framing. The first decoded frame stays visible during edits.
+- Scroll over selected media to zoom from 1× to 20× around the pointer. Drag to pan even at 1×. **Center** preserves zoom and **Reset** restores the original framing. Videos and GIFs loop as you edit. Switching tabs or leaving Silah pauses the preview.
 - With no selected media under the pointer, scrolling targets the top layer. It changes text size or resizes a shape around its center. One continuous scroll gesture takes one **Undo**.
-- Choose **Send to display** to save changes and send the layout. Hold the screen position buttons to move the panel. Text rendering may differ slightly from the preview.
+- Choose **Send to display** to send the layout without changing the saved profile. Hold the screen position buttons to move the panel. Text rendering may differ slightly from the preview.
 
 ### Video and troubleshooting
 

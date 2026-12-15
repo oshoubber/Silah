@@ -21,6 +21,7 @@ use std::{
 mod foundation;
 mod legacy;
 mod movie;
+pub(crate) use movie::preview_frames;
 mod pixels;
 struct Temporary(PathBuf);
 impl Drop for Temporary {
