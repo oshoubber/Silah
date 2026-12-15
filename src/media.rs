@@ -290,7 +290,7 @@ pub(crate) fn text_mask(
     family: &str,
     size: f32,
     text: &str,
-) -> io::Result<(image::GrayImage, u32, u32)> {
+) -> io::Result<(image::GrayImage, image::math::Rect)> {
     use std::ptr::null_mut;
     use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::*};
     let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
@@ -348,18 +348,27 @@ pub(crate) fn text_mask(
         GdiFlush();
         let b = std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize);
         let (mut ix, mut iy) = (w as u32, h as u32);
+        let (mut right, mut bottom) = (0, 0);
         let mask = image::GrayImage::from_fn(w as u32, h as u32, |x, y| {
             let alpha = b[((y * w as u32 + x) * 4) as usize];
             if alpha != 0 {
                 ix = ix.min(x);
                 iy = iy.min(y);
+                right = right.max(x + 1);
+                bottom = bottom.max(y + 1);
             }
             image::Luma([alpha])
         });
         DeleteDC(dc);
         DeleteObject(font);
         DeleteObject(bmp);
-        Ok((mask, ix, iy))
+        let ink = image::math::Rect {
+            x: ix,
+            y: iy,
+            width: right.saturating_sub(ix),
+            height: bottom.saturating_sub(iy),
+        };
+        Ok((mask, ink))
     }
 }
 // The device accepts portrait scans. Draw only occupied pixels into that
@@ -428,7 +437,7 @@ fn render(scene: &Scene, s: &Snapshot, overlay: bool, portrait: bool) -> io::Res
                 if text.is_empty() {
                     continue;
                 }
-                let (mask, ix, iy) = text_mask(&l.font_family, l.font_size, &text)?;
+                let (mask, ink) = text_mask(&l.font_family, l.font_size, &text)?;
                 let mut draw = |c: [u8; 4], offset: i64| {
                     let run = RgbaImage::from_fn(mask.width(), mask.height(), |a, b| {
                         Rgba([
@@ -441,8 +450,8 @@ fn render(scene: &Scene, s: &Snapshot, overlay: bool, portrait: bool) -> io::Res
                     blend(
                         &mut img,
                         &run,
-                        x - ix as i64 + offset,
-                        y - iy as i64 + offset,
+                        x - ink.x as i64 + offset,
+                        y - ink.y as i64 + offset,
                     )
                 };
                 if l.text_shadow {

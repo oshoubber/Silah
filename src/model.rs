@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -93,9 +93,9 @@ pub const EFFECTS: [&str; 8] = [
 ];
 pub const KINDS: [&str; 9] = [
     "Text",
-    "CPU",
-    "GPU",
-    "Liquid",
+    "CPU Temp",
+    "GPU Temp",
+    "Liquid Temp",
     "Rectangle",
     "Ellipse",
     "SVG",
@@ -270,7 +270,41 @@ impl Default for Layer {
         }
     }
 }
+pub fn layer_base(name: &str) -> &str {
+    let name = name.trim_end_matches(" copy");
+    match name.rsplit_once(' ') {
+        Some((base, n)) if n.parse::<u32>().is_ok() => base.trim_end_matches(" copy"),
+        _ => name,
+    }
+}
+
+pub fn numbered_copy(name: &str, used: &mut BTreeSet<String>) -> String {
+    let base = layer_base(name);
+    let base = if base.is_empty() { "Layer" } else { base };
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|candidate| used.insert(candidate.clone()))
+        .unwrap()
+}
+
 impl Layer {
+    pub fn set_sensor(&mut self, kind: u8) {
+        if !(1..=3).contains(&self.kind) || !(1..=3).contains(&kind) {
+            return;
+        }
+        let current = KINDS[self.kind as usize];
+        let base = layer_base(&self.name);
+        if base == current || current.strip_suffix(" Temp") == Some(base) {
+            let suffix = if self.kind == kind {
+                &self.name[base.len()..]
+            } else {
+                ""
+            };
+            self.name = format!("{}{suffix}", KINDS[kind as usize]);
+        }
+        self.kind = kind;
+    }
+
     pub fn region(&self) -> (u32, u32) {
         match self.media_region {
             1 => (0, 1504),
@@ -286,6 +320,9 @@ impl Layer {
     }
     pub fn live(&self) -> bool {
         matches!(self.kind, 1..=3 | 8)
+    }
+    pub fn uses_font(&self) -> bool {
+        !matches!(self.kind, 4..=7)
     }
     pub fn label(&self, s: &Snapshot) -> String {
         match self.kind {
@@ -482,10 +519,23 @@ impl Scene {
             });
         }
         for l in &mut self.layers {
+            // Upgrade legacy default names, including copies, without renaming custom layers.
+            l.set_sensor(l.kind);
             l.width = l.width.clamp(1., 4576.);
             l.height = l.height.clamp(1., 2160.);
             l.font_size = l.font_size.clamp(4., 600.);
             l.media_zoom = l.media_zoom.clamp(1., 20.);
+        }
+        if self.layers.iter().any(|l| l.name.ends_with(" copy")) {
+            let mut used = self.layers.iter().map(|l| l.name.clone()).collect();
+            for l in self
+                .layers
+                .iter_mut()
+                .rev()
+                .filter(|l| l.name.ends_with(" copy"))
+            {
+                l.name = numbered_copy(&l.name, &mut used);
+            }
         }
     }
 }

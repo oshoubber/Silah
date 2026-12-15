@@ -29,12 +29,9 @@ fn copy_name(cfg: &Settings) -> String {
     let base = cfg
         .selected_preset()
         .map_or("Layout", |i| &cfg.display_presets[i].name);
-    for number in 1.. {
-        let suffix = if number == 1 {
-            " copy".to_owned()
-        } else {
-            format!(" copy {number}")
-        };
+    let base = layer_base(base);
+    for number in 2.. {
+        let suffix = format!(" {number}");
         let mut name: String = base.chars().take(32 - suffix.len()).collect();
         name.push_str(&suffix);
         if !cfg
@@ -459,8 +456,9 @@ mod tests {
         app.cfg.state.display_composition.layers[0].x += 27.;
         let edited = app.cfg.state.display_composition.clone();
         app.presets.name = copy_name(&app.cfg);
-        assert_eq!(app.presets.name, "Black Holes copy");
+        assert_eq!(app.presets.name, "Black Holes 2");
         assert!(app.finish_preset_edit(Edit::Duplicate));
+        assert_eq!(copy_name(&app.cfg), "Black Holes 3");
         assert_eq!(app.cfg.selected_preset(), Some(1));
         assert_ne!(app.cfg.display_presets[1].id, original.id);
         assert_eq!(app.cfg.state.display_composition, edited);

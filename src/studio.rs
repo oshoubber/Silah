@@ -1,7 +1,9 @@
 use crate::model::Scene;
 use crate::{media, model::*, platform, theme::*};
 use eframe::egui::*;
+mod manipulation;
 mod playback;
+use manipulation::Resize;
 mod stack;
 mod typeface;
 use std::{
@@ -9,9 +11,6 @@ use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, channel},
 };
-#[derive(Clone)]
-struct DraggedLayers(BTreeSet<usize>);
-
 fn move_layers(
     layers: &mut Vec<Layer>,
     selection: &BTreeSet<usize>,
@@ -35,7 +34,10 @@ type Preview = Receiver<(Layer, Result<ColorImage, String>)>;
 pub struct Studio {
     pub jog: (u8, u8),
     selection: BTreeSet<usize>,
+    stack_focus: bool,
+    resize: Option<Resize>,
     collapsed: BTreeSet<String>,
+    group_edit: Option<(String, String)>,
     undo: VecDeque<Scene>,
     redo: Vec<Scene>,
     baseline: Option<Scene>,
@@ -95,6 +97,9 @@ fn center_media(l: &mut Layer) {
     l.media_free_pan = false;
 }
 fn zoom_at(l: &mut Layer, src: Option<Vec2>, anchor: Vec2, steps: f64) -> bool {
+    if l.live() {
+        return false; // Live labels are sized by their font in the Inspector.
+    }
     let factor = 1.08_f64.powf(steps);
     match l.kind {
         7 => {}
@@ -331,25 +336,41 @@ impl Studio {
         self.pending = None;
     }
     fn select_group(&mut self, scene: &Scene, name: &str) {
-        self.selection = scene
+        self.selection.clear();
+        self.toggle_group(scene, name);
+    }
+    fn toggle_group(&mut self, scene: &Scene, name: &str) {
+        let members = scene
             .layers
             .iter()
             .enumerate()
             .filter(|(_, l)| l.group_name.as_deref() == Some(name))
-            .map(|(i, _)| i)
-            .collect();
+            .map(|(i, _)| i);
+        if members.clone().all(|i| self.selection.contains(&i)) {
+            for i in members {
+                self.selection.remove(&i);
+            }
+        } else {
+            self.selection.extend(members);
+        }
     }
-    fn select(&mut self, scene: &Scene, i: usize, add: bool) {
-        if add {
+    fn select(&mut self, scene: &Scene, i: usize, modifiers: Modifiers) {
+        let group = scene.layers[i]
+            .group_name
+            .as_deref()
+            .filter(|s| !s.is_empty());
+        if modifiers.shift
+            && let Some(name) = group
+        {
+            self.toggle_group(scene, name);
+            return;
+        }
+        if modifiers.command || modifiers.shift {
             if !self.selection.remove(&i) {
                 self.selection.insert(i);
             }
             return;
         }
-        let group = scene.layers[i]
-            .group_name
-            .as_deref()
-            .filter(|s| !s.is_empty());
         // Enter a group on the first click, then address its members directly.
         if let Some(name) = group
             && (self.selection.is_empty()
@@ -451,11 +472,51 @@ impl Studio {
         let (r, resp) = ui.allocate_exact_size(vec2(w, z * 1080.), Sense::click_and_drag());
         let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
         p.rect_filled(r, 6, Color32::BLACK);
-        let bounds = |l: &Layer| {
+        // Measure live labels before hit testing, even on the first frame of
+        // a new reading. Never write these measurements into the saved scene.
+        self.labels
+            .retain(|&i, _| scene.layers.get(i).is_some_and(Layer::uses_font));
+        let prepare = |studio: &mut Self, i: usize, l: &Layer| {
+            let family = studio.typeface.family(ui.ctx(), i, &l.font_family);
+            studio
+                .labels
+                .entry(i)
+                .or_default()
+                .prepare(ui.ctx(), family, l.font_size, l.label(s));
+        };
+        for (i, l) in scene
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.uses_font())
+        {
+            prepare(self, i, l);
+        }
+        let extent = |studio: &Self, i: usize, l: &Layer| {
+            if l.uses_font() {
+                studio.labels[&i].extent(&p, l, z)
+            } else {
+                vec2(l.width, l.height)
+            }
+        };
+        let bounds = |studio: &Self, i: usize, l: &Layer| {
+            if l.uses_font() {
+                let size = extent(studio, i, l);
+                return Rect::from_min_size(r.min + vec2(l.x, l.y) * z, size * z).expand(3.);
+            }
             let [x, y, w, h] = region(l);
             Rect::from_min_size(r.min + vec2(x, y) * z, vec2(w, h) * z)
         };
-        let resize_id = resp.id.with("resize");
+        let hit = |studio: &Self, scene: &Scene, pos: Pos2| {
+            scene
+                .layers
+                .iter()
+                .enumerate()
+                .position(|(i, l)| bounds(studio, i, l).contains(pos))
+        };
+        if !resp.dragged() {
+            self.resize = None;
+        }
         let mut zoomed = None;
         if let Some(pos) = resp.hover_pos()
             && let Some(steps) = ui.input_mut(|input| {
@@ -473,12 +534,12 @@ impl Studio {
                         && scene
                             .layers
                             .get(i)
-                            .is_some_and(|l| l.kind == 7 && bounds(l).contains(pos))
+                            .is_some_and(|l| l.kind == 7 && bounds(self, i, l).contains(pos))
                 })
-                .or_else(|| scene.layers.iter().position(|l| bounds(l).contains(pos)))
+                .or_else(|| hit(self, scene, pos))
         {
             let l = &mut scene.layers[i];
-            let b = bounds(l);
+            let b = bounds(self, i, l);
             let src = if l.kind == 7 {
                 self.textures
                     .get(&key(l))
@@ -488,8 +549,11 @@ impl Studio {
                 None
             };
             if zoom_at(l, src, (pos - b.min) / b.size(), steps) {
+                if l.uses_font() {
+                    prepare(self, i, l);
+                }
                 if !self.selection.contains(&i) {
-                    self.select(scene, i, false);
+                    self.select(scene, i, Modifiers::NONE);
                 }
                 zoomed = Some(i);
             }
@@ -499,60 +563,76 @@ impl Studio {
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| resp.interact_pointer_pos())
         {
-            let resize = self.selection.len() == 1
-                && self.selection.first().is_some_and(|&i| {
-                    scene.layers[i].kind != 7 && bounds(&scene.layers[i]).max.distance(pos) < 12.
+            if self.selection.len() == 1
+                && let Some(&i) = self.selection.first()
+                && let Some(l) = scene.layers.get(i)
+                && l.kind != 7
+                && !l.live()
+                && bounds(self, i, l).max.distance(pos) < 10.
+            {
+                let delta = resp.total_drag_delta().unwrap_or_default();
+                self.resize = Some(Resize {
+                    index: i,
+                    size: extent(self, i, l),
+                    font: l.font_size,
+                    vertical: delta.y.abs() > delta.x.abs(),
                 });
-            ui.data_mut(|d| d.insert_temp(resize_id, resize));
-            if !resize {
+            } else {
                 let selected = self
                     .selection
                     .iter()
                     .copied()
-                    .find(|&i| bounds(&scene.layers[i]).contains(pos));
+                    .find(|&i| bounds(self, i, &scene.layers[i]).contains(pos));
                 let hit = if resp.drag_started() && selected.is_some() {
                     selected
                 } else {
-                    scene.layers.iter().position(|l| bounds(l).contains(pos))
+                    hit(self, scene, pos)
                 };
-                let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                let modifiers = ui.input(|i| i.modifiers);
                 if let Some(i) = hit {
                     if resp.clicked() || !self.selection.contains(&i) {
-                        self.select(scene, i, add);
+                        self.select(scene, i, modifiers);
                     }
-                } else if !add {
+                } else if !modifiers.command && !modifiers.shift {
                     self.selection.clear();
                 }
             }
         }
-        if resp.dragged() {
-            let resize = ui
-                .data(|d| d.get_temp::<bool>(resize_id))
-                .unwrap_or_default();
-            let d = resp.drag_delta() / z;
+        let dx = if self.selection.is_empty() {
+            0.
+        } else {
+            manipulation::nudge(ui, &resp, self.stack_focus)
+        };
+        if let Some(resize) = self.resize
+            && let Some(delta) = resp.total_drag_delta()
+            && self.selection.contains(&resize.index)
+        {
+            let l = &mut scene.layers[resize.index];
+            resize.apply(l, delta / z, ui.input(|input| input.modifiers.shift));
+            if l.uses_font() {
+                prepare(self, resize.index, l);
+            }
+        } else if resp.dragged() || dx != 0. {
+            let d = resp.drag_delta() / z + vec2(dx, 0.);
             for &i in &self.selection {
                 let l = &mut scene.layers[i];
                 if l.kind == 7 {
                     if let Some(Some(tex)) = self.textures.get(&key(l)) {
                         pan(l, tex.resolution_vec2(), d);
                     }
-                } else if resize {
-                    l.width = (l.width + d.x).clamp(12., 4576.);
-                    l.height = (l.height + d.y).clamp(12., 2160.);
                 } else {
-                    l.x = (l.x + d.x).clamp(-l.width + 4., 2284.);
-                    l.y = (l.y + d.y).clamp(-l.height + 4., 1076.);
+                    let size = extent(self, i, l);
+                    if d.x != 0. {
+                        l.x = (l.x + d.x).clamp(-size.x + 4., 2284.);
+                    }
+                    if d.y != 0. {
+                        l.y = (l.y + d.y).clamp(-size.y + 4., 1076.);
+                    }
                 }
             }
         }
-        self.labels.retain(|&i, _| {
-            scene
-                .layers
-                .get(i)
-                .is_some_and(|l| !matches!(l.kind, 4..=7))
-        });
         for (i, l) in scene.layers.iter().enumerate().rev() {
-            let b = bounds(l);
+            let b = bounds(self, i, l);
             let [red, g, blue, a] = crate::model::rgba(&l.color);
             let c = Color32::from_rgba_unmultiplied(red, g, blue, a);
             match l.kind {
@@ -571,22 +651,34 @@ impl Studio {
                         p.text(b.center(), Align2::CENTER_CENTER, &l.name, bold(14.), DIM);
                     }
                 }
-                _ => {
-                    let family = self.typeface.family(ui.ctx(), i, &l.font_family);
-                    let preview = self.labels.entry(i).or_default();
-                    preview.prepare(ui.ctx(), family, l.font_size, l.label(s));
-                    preview.paint(&p, l, b.min, z, c);
-                }
+                _ => self.labels[&i].paint(&p, l, r.min + vec2(l.x, l.y) * z, z, c),
             }
             if self.selection.contains(&i) {
                 p.rect_stroke(b, 1, (1.4, BLUE), StrokeKind::Inside);
-                if l.kind != 7 {
+                if l.kind != 7 && !l.live() {
                     p.rect_filled(Rect::from_center_size(b.max, Vec2::splat(8.)), 1, BLUE);
                 }
             }
         }
         let x = r.left() + 1504. * z;
         p.vline(x, r.y_range(), (1., Color32::from_white_alpha(74)));
+        if (resp.dragged() && self.resize.is_none()) || dx != 0. {
+            let moving = self
+                .selection
+                .iter()
+                .filter(|&&i| scene.layers[i].kind != 7)
+                .map(|&i| bounds(self, i, &scene.layers[i]))
+                .reduce(Rect::union);
+            if let Some(moving) = moving {
+                let others = scene
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, l)| l.kind != 7 && !self.selection.contains(i))
+                    .map(|(i, l)| bounds(self, i, l));
+                manipulation::guides(&p, r, x, moving, others);
+            }
+        }
         if scene.layers.is_empty() {
             p.text(
                 r.center(),
@@ -621,6 +713,7 @@ impl Studio {
         ui.heading("Inspector");
         ui.separator();
         let Some(&i) = self.selection.first() else {
+            self.group_edit = None;
             ui.add_space(10.);
             section(ui, "No layer selected");
             sub(
@@ -629,7 +722,11 @@ impl Studio {
             );
             return;
         };
+        let grouped = self.group_inspector(ui, scene);
         if self.selection.len() > 1 {
+            if grouped {
+                return;
+            }
             sub(ui, format!("{} layers selected", self.selection.len()));
             if button(ui, "Group").clicked() {
                 self.group_selection(scene);
@@ -642,8 +739,31 @@ impl Studio {
         } else {
             ui.spacing_mut().text_edit_width = ui.available_width() - 12.;
             sub(ui, "Layer name");
+            ui.text_edit_singleline(&mut scene.layers[i].name);
+            let kind = scene.layers[i].kind;
+            if matches!(kind, 1..=3) {
+                section(ui, "Temperature sensor");
+                let mut sensor = kind - 1;
+                segments(ui, &mut sensor, &["CPU", "GPU", "Liquid"]);
+                if sensor + 1 != kind {
+                    let name = KINDS[(sensor + 1) as usize];
+                    scene.layers[i].set_sensor(sensor + 1);
+                    if scene.layers[i].name == name {
+                        let mut used: BTreeSet<_> = scene
+                            .layers
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| *idx != i)
+                            .map(|(_, l)| l.name.clone())
+                            .collect();
+                        if used.contains(name) {
+                            scene.layers[i].name = numbered_copy(name, &mut used);
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
             let l = &mut scene.layers[i];
-            ui.text_edit_singleline(&mut l.name);
             if l.kind == 7 {
                 section(ui, "Placement");
                 let previous = l.media_region;
@@ -686,7 +806,7 @@ impl Studio {
                     sub(ui, "Text");
                     ui.text_edit_singleline(&mut l.text);
                 }
-                if !matches!(l.kind, 4..=7) {
+                if l.uses_font() {
                     sub(ui, "Typeface");
                     self.typeface.show(ui, i, &mut l.font_family);
                     ui.horizontal(|ui| {
@@ -701,7 +821,15 @@ impl Studio {
                 sub(ui, "Color and opacity");
                 color(ui, &mut l.color, true);
                 ui.separator();
-                section(ui, "Position and size");
+                let auto_size = l.uses_font();
+                section(
+                    ui,
+                    if auto_size {
+                        "Position"
+                    } else {
+                        "Position and size"
+                    },
+                );
                 ui.columns(2, |cols| {
                     for (i, (name, v, lo, hi)) in [
                         ("X", &mut l.x, -4576., 2288.),
@@ -710,6 +838,7 @@ impl Studio {
                         ("Height", &mut l.height, 1., 2160.),
                     ]
                     .into_iter()
+                    .take(if auto_size { 2 } else { 4 })
                     .enumerate()
                     {
                         let ui = &mut cols[i % 2];
@@ -935,21 +1064,7 @@ impl Studio {
                             self.selection =
                                 move_layers(&mut scene.layers, &self.selection, slots[i].unwrap());
                         }
-                        2 => {
-                            let mut copies: Vec<_> = self
-                                .selection
-                                .iter()
-                                .map(|i| scene.layers[*i].clone())
-                                .collect();
-                            for l in &mut copies {
-                                l.x += 32.;
-                                l.y += 32.;
-                                l.group_name = None;
-                                l.name.push_str(" copy");
-                            }
-                            self.selection = (0..copies.len()).collect();
-                            scene.layers.splice(0..0, copies);
-                        }
+                        2 => self.duplicate_selection(scene),
                         _ => delete = true,
                     }
                 }
@@ -992,20 +1107,23 @@ impl Studio {
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 2.;
                     section(ui, "2288 × 1080");
-                    sub(
-                        ui,
-                        if ui.available_width() < 190. {
-                            if scene.layers.iter().any(|l| l.kind == 7) {
-                                "Scroll to zoom"
-                            } else {
-                                "Drag to move"
-                            }
-                        } else if scene.layers.iter().any(|l| l.kind == 7) {
-                            "Scroll to zoom   ·   Drag to pan"
-                        } else {
-                            "Drag to move   ·   Corner to resize"
-                        },
-                    );
+                    let selected = self
+                        .selection
+                        .first()
+                        .filter(|_| self.selection.len() == 1)
+                        .map(|&i| scene.layers[i].kind);
+                    let compact = ui.available_width() < 190.;
+                    let hint = match selected {
+                        Some(1..=3 | 8) => "Drag to move",
+                        Some(0) => "Drag corner to scale text",
+                        Some(4) => "Shift + drag for square",
+                        Some(5) => "Shift + drag for circle",
+                        Some(7) if !compact => "Scroll to zoom   ·   Drag to pan",
+                        Some(7) => "Scroll to zoom",
+                        Some(6) if !compact => "Drag to move   ·   Corner to resize",
+                        _ => "Drag to move",
+                    };
+                    sub(ui, hint);
                 },
             );
         });
@@ -1132,6 +1250,114 @@ mod tests {
             assert_eq!(layer.media_zoom, 1.36);
             assert!(media_uv(&layer, src).center().distance(pos2(0.5, 0.5)) < 1e-5);
         }
+    }
+    #[test]
+    fn live_labels_fit_the_reading_and_move_from_the_corner_without_resizing() {
+        for kind in [1, 2, 3, 8] {
+            check_live_label(kind);
+        }
+    }
+    fn check_live_label(kind: u8) {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut studio = Studio::default();
+        studio.selection.insert(0);
+        let mut scene = Scene::default();
+        // A stale box in an existing profile must not trim the hit area.
+        scene.layers.push(Layer {
+            kind,
+            width: 30.,
+            height: 24.,
+            x: 120.,
+            y: 100.,
+            font_size: 128.,
+            ..Default::default()
+        });
+        let original = scene.layers[0].clone();
+        let mut render = |events, value| {
+            let snapshot = Snapshot {
+                cpu: value,
+                gpu: value,
+                liquid: value,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1144., 570.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    CentralPanel::no_frame().show(ui, |ui| {
+                        studio.canvas(ui, &mut scene, &snapshot);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            assert!(
+                !out.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == BLUE))
+            );
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.stroke.color == BLUE => Some(r.rect),
+                    _ => None,
+                })
+                .expect("live label selection outline")
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let missing = render(vec![], None);
+        let single = render(vec![], Some(9.));
+        let double = render(vec![], Some(28.));
+        let mut bounds = render(vec![], Some(100.));
+        assert!(bounds.width() > 120. && bounds.height() > 30.);
+        if kind != 8 {
+            assert!(missing.width() < single.width() && single.width() < double.width());
+            assert!(double.width() < bounds.width());
+            assert_eq!(missing.min, bounds.min);
+        }
+        for corner in [false, true] {
+            let start = if corner {
+                bounds.max
+            } else {
+                bounds.right_center()
+            } - vec2(2., 2.);
+            let end = start + vec2(30., 15.);
+            render(
+                vec![Event::PointerMoved(start), button(start, true)],
+                Some(100.),
+            );
+            render(vec![Event::PointerMoved(end)], Some(100.));
+            let moved = render(vec![button(end, false)], Some(100.));
+            assert!(moved.min.x > bounds.min.x && moved.min.y > bounds.min.y);
+            bounds = moved;
+        }
+        let l = &mut scene.layers[0];
+        assert!(!zoom_at(l, None, Vec2::ZERO, 1.));
+        assert_eq!(
+            *l,
+            Layer {
+                x: l.x,
+                y: l.y,
+                ..original
+            }
+        );
+        let mut out = ctx.run_ui(RawInput::default(), |ui| studio.inspector(ui, &mut scene));
+        out.textures_delta.clear();
+        let has = |name: &str| {
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == name))
+        };
+        assert!(has("Position") && has("X") && has("Y"));
+        assert!(!has("Width") && !has("Height"));
     }
     #[test]
     fn clicks_drill_into_a_group_and_drag_only_the_chosen_child() {

@@ -176,7 +176,7 @@ fn demo_data(cfg: &mut Settings) -> Snapshot {
         for (y, k, size, color) in [(358., 0, 84., "#FF67D2FF"), (500., kind, 190., "#FFFFFFFF")] {
             cfg.state.display_composition.layers.push(Layer {
                 kind: k,
-                name: name.into(),
+                name: if k == 0 { name } else { KINDS[k as usize] }.into(),
                 group_name: compact_capture.then(|| format!("{name} readings")),
                 text: name.into(),
                 x,

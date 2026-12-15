@@ -197,6 +197,7 @@ pub(super) struct Preview {
     size: i32,
     text: String,
     image: Option<(TextureHandle, Vec2)>,
+    ink_size: Vec2,
 }
 
 impl Preview {
@@ -206,6 +207,7 @@ impl Preview {
             family.clone_into(&mut self.family);
             self.size = size;
             self.text = value;
+            self.ink_size = Vec2::ZERO;
             if self.text.is_empty() {
                 self.image = None;
                 return;
@@ -213,7 +215,8 @@ impl Preview {
             self.image =
                 media::text_mask(family, size as f32, &self.text)
                     .ok()
-                    .map(|(mask, x, y)| {
+                    .map(|(mask, ink)| {
+                        self.ink_size = vec2(ink.width as f32, ink.height as f32);
                         let size = [mask.width() as usize, mask.height() as usize];
                         let pixels = mask
                             .into_raw()
@@ -225,9 +228,16 @@ impl Preview {
                             ColorImage::new(size, pixels),
                             TextureOptions::LINEAR,
                         );
-                        (texture, vec2(x as f32, y as f32))
+                        (texture, vec2(ink.x as f32, ink.y as f32))
                     });
         }
+    }
+    pub(super) fn extent(&self, p: &Painter, layer: &Layer, zoom: f32) -> Vec2 {
+        if self.image.is_none() {
+            let font = FontId::proportional((self.size as f32 * zoom).max(2.));
+            return p.layout_no_wrap(self.text.clone(), font, TEXT).size() / zoom;
+        }
+        self.ink_size + Vec2::splat(shadow_offset(layer))
     }
     pub(super) fn paint(&self, p: &Painter, layer: &Layer, pos: Pos2, zoom: f32, tint: Color32) {
         if self.text.is_empty() {
@@ -237,7 +247,7 @@ impl Preview {
             let dst = Rect::from_min_size(pos - *offset * zoom, tex.resolution_vec2() * zoom);
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
             if layer.text_shadow {
-                let shadow = (layer.font_size * 0.075).max(5.).floor() * zoom;
+                let shadow = shadow_offset(layer) * zoom;
                 p.image(
                     tex.id(),
                     dst.translate(Vec2::splat(shadow)),
@@ -255,6 +265,14 @@ impl Preview {
                 tint,
             );
         }
+    }
+}
+
+fn shadow_offset(layer: &Layer) -> f32 {
+    if layer.text_shadow {
+        (layer.font_size * 0.075).max(5.).floor()
+    } else {
+        0.
     }
 }
 
@@ -298,6 +316,40 @@ mod tests {
             media::text_mask(family, 64., "Silah 42").unwrap().0
         };
         assert_ne!(mask("Arial"), mask("Courier New"));
+    }
+
+    #[test]
+    fn clock_extent_tracks_visible_pixels_across_hour_font_and_shadow_changes() {
+        let ctx = Context::default();
+        let mut cache = Preview::default();
+        let mut layer = Layer {
+            kind: 8,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            let mut measure = |time: &str, family: &str, size: f32, shadow: bool| {
+                layer.font_size = size;
+                layer.text_shadow = shadow;
+                cache.prepare(ui.ctx(), family, size, time.into());
+                let extent = cache.extent(ui.painter(), &layer, 0.5);
+                let (mask, _) = media::text_mask(family, size, time).unwrap();
+                let mut ink = Rect::NOTHING;
+                for (x, y, pixel) in mask.enumerate_pixels() {
+                    if pixel[0] != 0 {
+                        ink.extend_with(pos2(x as f32, y as f32));
+                    }
+                }
+                let expected = ink.size() + Vec2::splat(1. + shadow_offset(&layer));
+                assert_eq!(extent, expected);
+                extent
+            };
+            let short = measure("9:59 AM", "Segoe UI", 96., false);
+            let long = measure("10:00 AM", "Segoe UI", 96., false);
+            assert!(long.x > short.x);
+            let pm = measure("3:20 PM", "Arial", 144., true);
+            assert!(pm.y > long.y);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

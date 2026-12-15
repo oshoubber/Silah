@@ -1,6 +1,71 @@
 use super::*;
 const GROUP_HEIGHT: f32 = 34.;
 
+struct DraggedLayers {
+    indices: BTreeSet<usize>,
+    header: bool,
+}
+
+struct DropSlot<'a> {
+    index: usize,
+    group: Option<&'a str>,
+    line: [Pos2; 2],
+}
+
+fn drop_slot<'a>(
+    drag: &DraggedLayers,
+    block: &Block<'a>,
+    bounds: Rect,
+    sibling: Option<(Rect, usize)>,
+    pos: Pos2,
+) -> Option<DropSlot<'a>> {
+    let first = block.members[0];
+    let last = *block.members.last()?;
+    let header = pos.y < bounds.top() + GROUP_HEIGHT;
+    // A group's interior accepts layers. Its outer edges and left gutter
+    // remain available for dropping before or after the whole group.
+    let join = block.name.filter(|_| {
+        !drag.header
+            && pos.y > bounds.top() + 5.
+            && pos.y < bounds.bottom() - 5.
+            && (header || pos.x >= bounds.left() + 12.)
+    });
+    let (index, y) = if join.is_some() {
+        if let Some((rect, i)) = sibling.filter(|_| !header) {
+            if drag.indices.contains(&i) {
+                return None;
+            }
+            if pos.y > rect.center().y {
+                (i + 1, rect.bottom())
+            } else {
+                (i, rect.top())
+            }
+        } else {
+            (first, bounds.top() + GROUP_HEIGHT)
+        }
+    } else {
+        if (drag.header || block.name.is_none()) && drag.indices.contains(&first) {
+            return None;
+        }
+        let middle = if block.name.is_some() && header {
+            bounds.top() + GROUP_HEIGHT * 0.5
+        } else {
+            bounds.center().y
+        };
+        if pos.y > middle {
+            (last + 1, bounds.bottom())
+        } else {
+            (first, bounds.top())
+        }
+    };
+    let left = bounds.left() + if join.is_some() { 12. } else { 0. };
+    Some(DropSlot {
+        index,
+        group: join,
+        line: [pos2(left, y), pos2(bounds.right(), y)],
+    })
+}
+
 #[test]
 fn expanded_scrollbar_clears_group_and_layer_rows() {
     for (width, dpi) in [(184., 1.), (224., 1.25), (282., 2.)] {
@@ -145,19 +210,133 @@ fn neighbors(list: &[Block], selection: &BTreeSet<usize>) -> [Option<usize>; 2] 
     [None, None]
 }
 
+fn next_group(used: &BTreeSet<String>) -> String {
+    (1..)
+        .map(|n| format!("Group {n}"))
+        .find(|name| !used.contains(name))
+        .unwrap()
+}
+
 impl Studio {
+    fn selected_group<'a>(&self, scene: &'a Scene) -> Option<&'a str> {
+        let name = scene.layers[*self.selection.first()?]
+            .group_name
+            .as_deref()?;
+        (!name.is_empty()
+            && scene.layers.iter().enumerate().all(|(i, l)| {
+                self.selection.contains(&i) == (l.group_name.as_deref() == Some(name))
+            }))
+        .then_some(name)
+    }
+
+    pub(super) fn group_inspector(&mut self, ui: &mut Ui, scene: &mut Scene) -> bool {
+        let Some(name) = self.selected_group(scene) else {
+            self.group_edit = None;
+            return false;
+        };
+        if self.group_edit.as_ref().is_none_or(|(old, _)| old != name) {
+            self.group_edit = Some((name.to_owned(), name.to_owned()));
+        }
+        let (_, draft) = self.group_edit.as_mut().unwrap();
+        sub(ui, "Group name");
+        let field = ui.add(
+            TextEdit::singleline(draft)
+                .char_limit(64)
+                .desired_width(ui.available_width() - 12.),
+        );
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            name.clone_into(draft);
+        }
+        let candidate = draft.trim();
+        let changed = !candidate.is_empty() && candidate != name;
+        let conflict = changed
+            && scene.layers.iter().any(|l| {
+                l.group_name
+                    .as_deref()
+                    .is_some_and(|g| g != name && g.to_lowercase() == candidate.to_lowercase())
+            });
+        let valid = changed && !conflict;
+        let (rename, ungroup) = ui
+            .horizontal_wrapped(|ui| {
+                (
+                    enabled_button(ui, "Rename", valid).clicked(),
+                    button(ui, "Ungroup").clicked(),
+                )
+            })
+            .inner;
+        if conflict {
+            sub(ui, "Another group already uses that name.");
+        }
+        if ungroup || (valid && (rename || enter)) {
+            let new = (!ungroup).then(|| candidate.to_owned());
+            let folded = self.collapsed.remove(name);
+            if let Some(n) = &new {
+                self.collapsed.remove(n);
+                if folded {
+                    self.collapsed.insert(n.clone());
+                }
+            }
+            for &i in &self.selection {
+                scene.layers[i].group_name.clone_from(&new);
+            }
+            self.group_edit = None;
+            ui.ctx().request_repaint();
+        }
+        true
+    }
+
+    pub(super) fn duplicate_selection(&mut self, scene: &mut Scene) {
+        let mut used: BTreeSet<_> = scene
+            .layers
+            .iter()
+            .filter_map(|l| l.group_name.clone())
+            .collect();
+        let mut groups = BTreeMap::new();
+        for block in blocks(&scene.layers) {
+            if let Some(name) = block.name
+                && block.members.iter().all(|i| self.selection.contains(i))
+            {
+                let copy = if layer_base(name) == "Group" {
+                    next_group(&used)
+                } else {
+                    numbered_copy(name, &mut used)
+                };
+                self.collapsed.remove(&copy);
+                used.insert(copy.clone());
+                groups.insert(name, copy);
+            }
+        }
+        let mut names = scene.layers.iter().map(|l| l.name.clone()).collect();
+        let copies: Vec<_> = self
+            .selection
+            .iter()
+            .map(|&i| {
+                let mut layer = scene.layers[i].clone();
+                layer.x += 32.;
+                layer.y += 32.;
+                layer.group_name = layer
+                    .group_name
+                    .as_deref()
+                    .and_then(|n| groups.get(n))
+                    .cloned();
+                layer.name = numbered_copy(&layer.name, &mut names);
+                layer
+            })
+            .collect();
+        self.selection = (0..copies.len()).collect();
+        scene.layers.splice(0..0, copies);
+    }
+
     pub(super) fn group_selection(&mut self, scene: &mut Scene) {
         let used: BTreeSet<_> = scene
             .layers
             .iter()
             .enumerate()
             .filter(|(i, _)| !self.selection.contains(i))
-            .filter_map(|(_, l)| l.group_name.as_deref())
+            .filter_map(|(_, l)| l.group_name.clone())
             .collect();
-        let name = (1..)
-            .map(|n| format!("Group {n}"))
-            .find(|s| !used.contains(s.as_str()))
-            .unwrap();
+        let name = next_group(&used);
         self.collapsed.remove(&name);
         for &i in &self.selection {
             scene.layers[i].group_name = Some(name.clone());
@@ -173,16 +352,24 @@ impl Studio {
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::Grab);
-        if header.clicked() || header.drag_started() {
+        if header.clicked() && ui.input(|i| i.modifiers.shift) {
+            self.toggle_group(scene, name);
+        } else if header.clicked() {
             self.select_group(scene, name);
-        }
-        if header.clicked() && !self.collapsed.remove(name) {
-            self.collapsed.insert(name.to_owned());
+            if !self.collapsed.remove(name) {
+                self.collapsed.insert(name.to_owned());
+            }
         }
         if header.drag_started() {
-            header.dnd_set_drag_payload(DraggedLayers(self.selection.clone()));
+            if !members.iter().all(|i| self.selection.contains(i)) {
+                self.select_group(scene, name);
+            }
+            header.dnd_set_drag_payload(DraggedLayers {
+                indices: self.selection.clone(),
+                header: true,
+            });
         }
-        let selected = members.iter().eq(self.selection.iter());
+        let selected = members.iter().all(|i| self.selection.contains(i));
         let expanded = !self.collapsed.contains(name);
         let action = if expanded { "Collapse" } else { "Expand" };
         header.widget_info(|| {
@@ -224,7 +411,9 @@ impl Studio {
             ],
             (1.6, color),
         ));
-        header.on_hover_text(format!("{action} {name}  ·  Drag to reorder"))
+        header.on_hover_text(format!(
+            "{action} {name}  ·  Drag to reorder  ·  Rename in Inspector"
+        ))
     }
 
     pub(super) fn stack(
@@ -235,7 +424,7 @@ impl Studio {
     ) -> [Option<usize>; 2] {
         let list = blocks(&scene.layers);
         let mut dropped = None;
-        let mut group_focus = false;
+        let mut stack_focus = false;
         // Keep the full hover width and a gap outside the layer hit targets.
         let scroll = &mut ui.spacing_mut().scroll;
         scroll.floating_allocated_width = scroll.bar_width + 7.;
@@ -269,7 +458,7 @@ impl Studio {
                     if let Some(name) = group {
                         let header = self.group_row(ui, scene, name, &block.members);
                         bounds = header.rect;
-                        group_focus |= header.has_focus();
+                        stack_focus |= header.has_focus();
                     }
                     if !group.is_some_and(|name| self.collapsed.contains(name)) {
                         for &i in &block.members {
@@ -290,14 +479,18 @@ impl Studio {
                                     Sense::click_and_drag(),
                                 )
                                 .on_hover_cursor(CursorIcon::Grab);
+                            stack_focus |= action.has_focus();
                             action.widget_info(|| {
                                 WidgetInfo::selected(Role::Button, true, selected, &l.name)
                             });
-                            if action.drag_started() && !selected {
-                                self.select(scene, i, false);
-                            }
                             if action.drag_started() {
-                                action.dnd_set_drag_payload(DraggedLayers(self.selection.clone()));
+                                if !selected || self.selected_group(scene).is_some() {
+                                    self.selection = BTreeSet::from([i]);
+                                }
+                                action.dnd_set_drag_payload(DraggedLayers {
+                                    indices: self.selection.clone(),
+                                    header: false,
+                                });
                             }
                             highlight(ui, &action, selected, 8);
                             let c = if selected { BLUE } else { DIM };
@@ -325,42 +518,35 @@ impl Studio {
                                 );
                             });
                             if action.on_hover_text(&l.name).clicked() {
-                                self.select(
-                                    scene,
-                                    i,
-                                    ui.input(|i| i.modifiers.command || i.modifiers.shift),
-                                );
+                                self.select(scene, i, ui.input(|i| i.modifiers));
                             }
                         }
                     }
-                    if let Some(src) = &drag
-                        && let Some(pos) = pointer
-                        && ui.clip_rect().contains(pos)
-                        && (bounds.expand(2.).contains(pos)
-                            || (index + 1 == list.len() && pos.y > bounds.bottom()))
-                    {
-                        let (target, first, last) =
-                            if block.members.iter().any(|i| src.0.contains(i)) {
-                                let Some((b, i)) = sibling else { continue };
-                                if src.0.contains(&i) {
-                                    continue;
-                                }
-                                (b, i, i)
-                            } else {
-                                (bounds, block.members[0], *block.members.last().unwrap())
-                            };
-                        let after = if group.is_some()
-                            && target == bounds
-                            && pos.y < bounds.top() + GROUP_HEIGHT
+                    let target = drag.as_ref().zip(pointer).and_then(|(src, pos)| {
+                        if ui.clip_rect().contains(pos)
+                            && (bounds.expand(2.).contains(pos)
+                                || (index + 1 == list.len() && pos.y > bounds.bottom()))
                         {
-                            pos.y > bounds.top() + GROUP_HEIGHT / 2.
+                            drop_slot(src, block, bounds, sibling, pos).map(|slot| (src, slot))
                         } else {
-                            pos.y > target.center().y
-                        };
-                        let y = if after { target.bottom() } else { target.top() };
-                        ui.painter().hline(target.x_range(), y, (2., BLUE));
+                            None
+                        }
+                    });
+                    if let Some(name) = group {
+                        let joining = target
+                            .as_ref()
+                            .is_some_and(|(_, slot)| slot.group.is_some());
+                        let glow = motion(ui, ui.scope_id().with(("drop-group", name)), joining);
+                        if glow > 0. {
+                            let header = bounds.with_max_y(bounds.top() + GROUP_HEIGHT);
+                            ui.painter()
+                                .rect_filled(header, 7, BLUE.gamma_multiply(glow * 0.16));
+                        }
+                    }
+                    if let Some((src, slot)) = target {
+                        ui.painter().line_segment(slot.line, (2., BLUE));
                         if ui.input(|i| i.pointer.any_released()) {
-                            dropped = Some((src.clone(), if after { last + 1 } else { first }));
+                            dropped = Some((src.clone(), slot));
                         }
                     }
                 }
@@ -369,11 +555,22 @@ impl Studio {
                 }
             });
         crate::glass::scroll_edges(ui, panel, &rows);
+        self.stack_focus = stack_focus;
         let slots = neighbors(&list, &self.selection);
         let target = if let Some((src, slot)) = dropped {
-            self.selection = src.0.clone();
-            Some(slot)
-        } else if (group_focus || ui.memory(|m| m.focused().is_none()))
+            let index = slot.index;
+            self.selection = src.indices.clone();
+            if !src.header {
+                let group = slot.group.map(str::to_owned);
+                if let Some(name) = &group {
+                    self.collapsed.remove(name);
+                }
+                for &i in &self.selection {
+                    scene.layers[i].group_name.clone_from(&group);
+                }
+            }
+            Some(index)
+        } else if (stack_focus || ui.memory(|m| m.focused().is_none()))
             && !Popup::is_any_open(ui.ctx())
         {
             [Key::ArrowUp, Key::ArrowDown]
