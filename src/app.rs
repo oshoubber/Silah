@@ -27,6 +27,12 @@ mod preferences;
 mod updates;
 const TABS: [&str; 5] = ["Dashboard", "Cooling", "Lighting", "Display", "Settings"];
 
+#[derive(Clone, Copy, PartialEq)]
+enum Commit {
+    Save,
+    Activate,
+    Display,
+}
 pub struct App {
     updates: Option<Receiver<runtime::Update>>,
     updater: updates::Editor,
@@ -34,6 +40,8 @@ pub struct App {
     panel: bool,
     cfg: Settings,
     saved: Settings,
+    live: State,
+    before_preview: Option<State>,
     data: Snapshot,
     dir: PathBuf,
     demo: bool,
@@ -145,12 +153,18 @@ fn demo_data(cfg: &mut Settings) -> Snapshot {
             name: "Unused port".into(),
             rpm: None,
         });
-        for id in ["/lpc/it8696e/0/control/2", "/gpu-nvidia/0/control/1"] {
-            cfg.state.fan_assignments.insert(id.into(), Fan::default());
+        s.header_status = Some([1, 1]);
+        s.header_rpm = [Some(771), Some(1077)];
+        for (i, id) in HEADERS.into_iter().enumerate() {
+            let name = format!("P28 {}", i + 1);
+            cfg.state.fan_aliases.insert(id.into(), name.clone());
+            s.fans.push(Output {
+                id: id.into(),
+                name,
+                rpm: s.header_rpm[i],
+                read_only: true,
+            });
         }
-        cfg.state
-            .fan_aliases
-            .insert("/lpc/it8696e/0/control/2".into(), "P28 1".into());
     }
     cfg.state.automatic_cooling = true;
     for (x, kind, name) in [(120., 1, "CPU"), (820., 2, "GPU"), (1620., 3, "Liquid")] {
@@ -198,12 +212,28 @@ impl App {
         let (tx, rx) = channel();
         let mut tab = 0;
         let saved = cfg.clone();
+        let live = start
+            .as_mut()
+            .and_then(|s| s.live.take())
+            .unwrap_or_else(|| cfg.state.clone());
+        let mut before_preview = None;
         let mut profile_edits = BTreeMap::new();
         if let Some(d) = start.as_mut().and_then(|s| s.draft.take()) {
             cfg = d.cfg;
+            before_preview = d.before_preview;
             profile_edits = d.profile_edits;
             tab = d.tab.min(4);
         }
+        let fan = if demo && data.header_status.is_some() {
+            cfg.state.radiator = Fan {
+                mode: 1,
+                static_duty: 90.,
+                ..Default::default()
+            };
+            RAD.to_owned()
+        } else {
+            String::new()
+        };
         let tray = None;
         let logo = None;
         let profile_name = cfg
@@ -224,6 +254,8 @@ impl App {
             tray,
             panel: start.is_some(),
             saved,
+            live,
+            before_preview,
             cfg,
             data,
             dir,
@@ -235,7 +267,7 @@ impl App {
             profile_edits,
             tx,
             rx,
-            fan: String::new(),
+            fan,
             light: String::new(),
             studio: Studio::default(),
             profile_name,
@@ -336,7 +368,7 @@ impl App {
         } else {
             "Settings saved".into()
         };
-        if self.apply(ctx, &next, false) {
+        if self.commit(ctx, &next, Commit::Save) {
             self.cfg = next;
             self.profile_edits
                 .retain(|id, _| self.cfg.profiles.iter().any(|p| p.id == *id));
@@ -355,12 +387,11 @@ impl App {
         if self.armed || self.demo {
             // Switching profiles must not commit a pending Windows service change.
             next.disable_l_connect_on_startup = self.saved.disable_l_connect_on_startup;
-            if !self.apply(ctx, &next, false) {
+            if !self.commit(ctx, &next, Commit::Activate) {
                 return;
             }
         }
-        // Only saved values reach the controller. Keep edits in the editor, even
-        // when the panel is closed to the tray and reopened.
+        // Switching activates the saved profile. Reopen any draft without sending it.
         if let Some(old) = old {
             self.profile_edits
                 .insert(self.cfg.profiles[old].id.clone(), self.cfg.state.clone());
@@ -375,21 +406,59 @@ impl App {
         self.status.flash(message);
         ctx.request_repaint();
     }
-    fn apply(&mut self, ctx: &Context, next: &Settings, send: bool) -> bool {
+    fn apply_speed(&mut self, id: &str) {
+        if (!self.armed && !self.demo) || self.data.blocked {
+            return;
+        }
+        if !self.cfg.state.same_speed(&self.saved.state, id) {
+            self.before_preview.get_or_insert_with(|| self.live.clone());
+        }
+        self.live.set_speed_from(&self.cfg.state, id);
+        if self.live.same_speeds(&self.saved.state) {
+            self.before_preview = None;
+        }
+        self.command(Cmd::Sync(Box::new(self.live.clone())));
+        self.status.flash("Speed settings sent");
+    }
+    fn commit(&mut self, ctx: &Context, next: &Settings, mode: Commit) -> bool {
         if self.data.blocked {
             self.status
                 .error("Exit the original Silah and reopen this app first.");
             return false;
         }
+        let mut display_only;
+        let next = if mode == Commit::Display {
+            display_only = self.saved.clone();
+            display_only.state.display_composition = next.state.display_composition.clone();
+            display_only.state.screen_brightness = next.state.screen_brightness;
+            display_only.state.display_enabled = next.state.display_enabled;
+            &display_only
+        } else {
+            next
+        };
+        let first = !self.armed && !self.demo;
+        if !self.demo
+            && let Err(e) = save(&self.dir, next)
+        {
+            self.status.error(format!("Could not save settings. {e}"));
+            return false;
+        }
+        // Saving and sending an OLED scene must never activate pending speeds.
+        // Startup, Take control and a deliberate profile switch use the saved speeds.
+        let mut active = next.state.clone();
+        if !first && mode != Commit::Activate {
+            active.copy_speeds(&self.live);
+        }
+        let changed = self.live != active;
+        self.live = active;
+        if mode != Commit::Display {
+            self.before_preview = None;
+        }
         if self.demo {
             self.saved = next.clone();
             return true;
         }
-        let first = !self.armed;
-        if let Err(e) = save(&self.dir, next) {
-            self.status.error(format!("Could not save settings. {e}"));
-            return false;
-        }
+        let send = mode == Commit::Display;
         let a = &next.state;
         let b = &self.saved.state;
         let display = first
@@ -408,7 +477,9 @@ impl App {
             self.tray = Tray::install(shell::window());
         }
         self.saved = next.clone();
-        self.command(Cmd::Sync(Box::new(a.clone())));
+        if first || changed {
+            self.command(Cmd::Sync(Box::new(self.live.clone())));
+        }
         if display {
             runtime::request(Request::Display(runtime::display_action(a, send)));
         } else if brightness && a.display_enabled {
@@ -417,6 +488,10 @@ impl App {
         true
     }
     fn restore(&mut self) {
+        if let Some(previous) = self.before_preview.take() {
+            self.live.copy_speeds(&previous);
+            self.command(Cmd::Sync(Box::new(self.live.clone())));
+        }
         self.cfg = self.saved.clone();
         self.studio.reset();
         self.profile_name = self
@@ -545,7 +620,7 @@ impl App {
                     }
                 }
             }
-            if dirty && button(ui, "Revert").clicked() {
+            if (dirty || self.before_preview.is_some()) && button(ui, "Revert").clicked() {
                 self.restore();
                 dirty = false;
             }
@@ -731,6 +806,7 @@ impl Drop for App {
                 Box::new(Draft {
                     cfg: std::mem::take(&mut self.cfg),
                     tab: self.tab,
+                    before_preview: self.before_preview.take(),
                     profile_edits: std::mem::take(&mut self.profile_edits),
                 })
             })));
@@ -866,7 +942,10 @@ impl eframe::App for App {
                         self.status.error(error);
                     }
                     jog = hold;
-                    if send && self.apply(ui.ctx(), &self.cfg.clone(), true) && !self.demo {
+                    if send
+                        && self.commit(ui.ctx(), &self.cfg.clone(), Commit::Display)
+                        && !self.demo
+                    {
                         self.status.expect_display();
                     }
                 }
@@ -1333,12 +1412,90 @@ mod ui_tests {
         p.click(1, 800., 165.);
         assert_eq!(p.app.cfg.state.fan_assignments[PUMP].mode, 1);
         assert_eq!(p.app.saved.state.fan_assignments[PUMP].mode, 2);
-        p.click(1, 1055., 300.);
+        p.click(1, 1055., 315.);
         assert!(p.app.cfg.state.fan_assignments[PUMP].static_duty > 60.);
         p.click(2, 916., 164.);
         assert_eq!(p.app.cfg.state.lighting_assignments[RING].effect, 1);
         p.app.restore();
         assert_eq!(p.app.cfg, p.app.saved);
+    }
+    #[test]
+    fn p28_apply_is_live_and_local_and_save_is_persistent() {
+        let mut p = Preview::two_profiles();
+        let original = p.app.saved.clone();
+        p.app.data.header_rpm = [Some(771), Some(1077)];
+        p.app.data.header_status = Some([1, 1]);
+        for id in HEADERS {
+            p.app.data.fans.push(Output {
+                id: id.into(),
+                read_only: true,
+                rpm: Some(771),
+                ..Default::default()
+            });
+        }
+        p.app.fan = RAD.into();
+        p.app.cfg.state.radiator = Fan {
+            mode: 1,
+            static_duty: 90.,
+            ..Default::default()
+        };
+        p.app.cfg.state.fan_assignments.get_mut(PUMP).unwrap().mode = 1;
+        p.app.cfg.state.curve[0].duty = 48.;
+        p.app.cfg.state.screen_brightness = 13;
+        p.click(1, 1170., 175.);
+        assert_eq!(p.app.live.radiator.static_duty, 90.);
+        assert_eq!(p.app.live.radiator.mode, 1);
+        assert_eq!(p.app.live.fan_assignments, original.state.fan_assignments);
+        assert_eq!(p.app.live.curve, original.state.curve);
+        assert_eq!(
+            p.app.live.screen_brightness,
+            original.state.screen_brightness
+        );
+        assert_eq!(p.app.saved, original);
+        p.app.restore();
+        assert_eq!(p.app.live, original.state);
+        p.app.cfg.state.radiator = Fan {
+            mode: 1,
+            static_duty: 70.,
+            ..Default::default()
+        };
+        p.app.save_changes(&p.ctx);
+        assert_eq!(p.app.saved.profiles[0].state.radiator.static_duty, 70.);
+        assert_eq!(p.app.live, original.state);
+        p.app.switch_profile(&p.ctx, 1);
+        p.app.switch_profile(&p.ctx, 0);
+        assert_eq!(p.app.live.radiator.static_duty, 70.);
+    }
+    #[test]
+    fn tray_reopen_retains_session_speed_and_revert_baseline() {
+        let mut p = Preview::new();
+        let saved = p.app.saved.clone();
+        p.app.cfg.state.radiator = Fan {
+            mode: 1,
+            static_duty: 90.,
+            ..Default::default()
+        };
+        p.app.apply_speed(RAD);
+        let start = Start {
+            live: Some(p.app.live.clone()),
+            blocked: false,
+            draft: Some(Draft {
+                cfg: p.app.cfg.clone(),
+                before_preview: p.app.before_preview.clone(),
+                tab: 1,
+                ..Default::default()
+            }),
+        };
+        let mut reopened = App::new(
+            true,
+            Some(serde_json::from_slice(&serde_json::to_vec(&start).unwrap()).unwrap()),
+        );
+        reopened.panel = false;
+        assert_eq!(reopened.live.radiator.static_duty, 90.);
+        assert_eq!(reopened.saved, saved);
+        reopened.restore();
+        assert_eq!(reopened.live, saved.state);
+        assert_eq!(reopened.cfg, saved);
     }
     #[test]
     fn radiator_and_update_notice_fit_compact_and_scaled_editors() {
@@ -1392,6 +1549,7 @@ mod ui_tests {
                         || matches!(
                             name,
                             "P28 radiator"
+                                | "Apply"
                                 | "Identify"
                                 | "Fixed speed"
                                 | "Temperature curve"
@@ -1414,6 +1572,7 @@ mod ui_tests {
             for label in [
                 "P28 radiator",
                 "770   /   1094 RPM",
+                "Apply",
                 "Fixed speed",
                 "Temperature curve",
                 "SYS_FAN1",

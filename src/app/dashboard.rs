@@ -239,7 +239,7 @@ impl App {
         for (i, (name, value)) in [
             (
                 "Cooling",
-                if !self.cfg.state.automatic_cooling {
+                if !self.live.automatic_cooling {
                     "Off"
                 } else if self.armed || self.demo {
                     "Enabled"

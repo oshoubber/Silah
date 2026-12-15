@@ -23,10 +23,13 @@ use std::{
 pub struct Draft {
     pub cfg: Settings,
     pub tab: usize,
+    pub before_preview: Option<State>,
     pub profile_edits: std::collections::BTreeMap<String, State>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Start {
+    // The controller can outlive its editor and any unsaved speed preview.
+    pub live: Option<State>,
     pub draft: Option<Draft>,
     pub blocked: bool,
 }
@@ -135,6 +138,7 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
     let (updater, actions) = crate::updater::start(wake.clone(), demo, blocked);
     let mut ready = false;
     let mut draft = None;
+    let mut live = armed.then_some(cfg.state);
     let mut park = minimized && (armed || demo);
     let receiver = Arc::new(Mutex::new(rx));
     loop {
@@ -157,6 +161,7 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
         send(
             &mut input,
             &Start {
+                live: live.clone(),
                 draft: draft.take(),
                 blocked,
             },
@@ -221,7 +226,8 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
                     break;
                 }
                 Request::Control(c) if !matches!(c, Cmd::Stop) => {
-                    if !blocked && matches!(c, Cmd::Sync(_)) {
+                    if !blocked && let Cmd::Sync(state) = &c {
+                        live = Some((**state).clone());
                         armed = true
                     }
                     if let Some(ctrl) = &controller {

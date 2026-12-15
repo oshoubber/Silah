@@ -46,9 +46,13 @@ void main(){
     }
     else{
         float frost=style.y*.72+.02;
-        vec2 normal=normalize((max(d,0.)+.0001)*sign(q)+.00001);
+        // Fade each component to zero before crossing the pane's center.
+        // A normalized sign vector jumps at both axes and at the inner rim.
+        vec2 inset=size*.5-abs(q);
+        vec2 band=min(vec2(max(radius,16.)),size*.5);
+        vec2 bend=sign(q)*(1.-smoothstep(vec2(0.),band,inset));
         float edge=exp(min(sd,0.)*.19);
-        vec2 shifted=uv-(edge*25.+2.)*normal*windowSize.z/windowSize.xy;
+        vec2 shifted=uv-(edge*25.+2.)*bend*windowSize.z/windowSize.xy;
         c=pool(shifted,.9);
         float diag=dot(p/size,vec2(.59,-.41))+.41;
         c=mix(c,vec3(.047,.074,.095),frost);

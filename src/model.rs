@@ -8,6 +8,48 @@ use std::{
 pub const RAD: &str = "group:radiator";
 pub const HEADERS: [&str; 2] = ["/lpc/it8696e/0/control/1", "/lpc/it8696e/0/control/3"];
 impl State {
+    // Speed edits stay independent of the profile file until explicitly saved.
+    pub fn copy_speeds(&mut self, from: &State) {
+        self.automatic_cooling = from.automatic_cooling;
+        self.fan_assignments.clone_from(&from.fan_assignments);
+        self.radiator = from.radiator;
+        self.radiator_target = from.radiator_target;
+        self.curve.clone_from(&from.curve);
+    }
+    pub fn same_speeds(&self, other: &State) -> bool {
+        self.automatic_cooling == other.automatic_cooling
+            && self.fan_assignments == other.fan_assignments
+            && self.radiator == other.radiator
+            && self.radiator_target == other.radiator_target
+            && self.curve == other.curve
+    }
+    pub fn output(&self, id: &str) -> Fan {
+        if id == RAD {
+            self.radiator
+        } else {
+            self.fan_assignments.get(id).copied().unwrap_or_default()
+        }
+    }
+    pub fn same_speed(&self, other: &State, id: &str) -> bool {
+        let fan = self.output(id);
+        self.automatic_cooling == other.automatic_cooling
+            && fan == other.output(id)
+            && (id != RAD || self.radiator_target == other.radiator_target)
+            && (fan.mode != 2 || self.curve == other.curve)
+    }
+    pub fn set_speed_from(&mut self, draft: &State, id: &str) {
+        self.automatic_cooling = draft.automatic_cooling;
+        let fan = draft.output(id);
+        if id == RAD {
+            self.radiator = fan;
+            self.radiator_target = draft.radiator_target;
+        } else {
+            self.fan_assignments.insert(id.to_string(), fan);
+        }
+        if fan.mode == 2 {
+            self.curve.clone_from(&draft.curve);
+        }
+    }
     pub fn paired(&self) -> bool {
         HEADERS.iter().all(|id| {
             self.fan_aliases

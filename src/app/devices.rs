@@ -40,10 +40,14 @@ fn visible(s: &Snapshot, lighting: bool, all: bool) -> Vec<Output> {
         items
     }
 }
-fn fan_mode(item: &Output, f: Fan) -> String {
+fn fan_mode(item: &Output, live: &State) -> String {
     if item.read_only {
         return "Motherboard".into();
     }
+    if !live.automatic_cooling {
+        return "Control off".into();
+    }
+    let f = live.output(&item.id);
     match f.mode {
         1 => format!("Fixed at {:.0}%", f.static_duty),
         2 => format!(
@@ -58,6 +62,63 @@ fn title<'a>(s: &'a State, item: &'a Output) -> &'a str {
         .get(&item.id)
         .filter(|v| !v.trim().is_empty())
         .unwrap_or(&item.name)
+}
+// Keep Apply next to the output it controls, even when the curve scrolls.
+fn speed_heading(
+    ui: &mut Ui,
+    id: &str,
+    draft: &State,
+    live: &State,
+    saved: &State,
+    enabled: bool,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        section(
+            ui,
+            if id == RAD {
+                "Control"
+            } else {
+                "Speed control"
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let hint = if draft.automatic_cooling != live.automatic_cooling {
+                "Apply the fan control switch to all outputs and this speed to the selected output."
+            } else if draft.output(id).mode == 2 {
+                "Apply this output and the shared curve to all outputs using it."
+            } else {
+                "Use this speed now. Save keeps it in your profile."
+            };
+            clicked = ui
+                .add_enabled_ui(enabled, |ui| primary(ui, "Apply"))
+                .inner
+                .on_hover_text(hint)
+                .clicked();
+            if draft.automatic_cooling != live.automatic_cooling {
+                ui.colored_label(
+                    GOLD,
+                    if draft.automatic_cooling {
+                        "Enable all assigned outputs"
+                    } else {
+                        "Release all outputs"
+                    },
+                );
+            } else if !draft.same_speed(live, id) {
+                ui.colored_label(
+                    DIM,
+                    if draft.same_speed(saved, id) {
+                        "Saved · Not applied"
+                    } else {
+                        "Not applied"
+                    },
+                );
+            } else if !draft.same_speed(saved, id) {
+                ui.colored_label(BLUE, "Session only");
+            }
+        });
+    });
+    clicked
 }
 impl App {
     pub(super) fn devices(&mut self, ui: &mut Ui, lighting: bool) {
@@ -186,7 +247,7 @@ impl App {
                         format!(
                             "{}   ·   {}",
                             item.rpm.map_or("No RPM".into(), |v| format!("{v} RPM")),
-                            fan_mode(item, s.fan_assignments.get(id).copied().unwrap_or_default())
+                            fan_mode(item, &self.live)
                         )
                     };
                     let name_layout = p.layout_no_wrap(name.into(), bold(14.), TEXT);
@@ -252,7 +313,8 @@ impl App {
         header.horizontal(|ui| {
             ui.heading("P28 radiator");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                control(ui, &mut s.automatic_cooling, "Fan control");
+                control(ui, &mut s.automatic_cooling, "Fan control")
+                    .on_hover_text("Allow Silah to control all assigned fan and pump speeds.");
             });
         });
         let ready = self.data.header_status.is_some();
@@ -293,22 +355,39 @@ impl App {
             18.,
             "radiator-settings",
         );
-        ScrollArea::vertical().id_salt("paired").show(&mut body,|ui|{
-            ui.set_width(ui.available_width());
-            if !ready{
-                sub(ui,"Update the sensor in Settings to enable speed control.");
-                return;
-            }
-            if !s.automatic_cooling{ui.colored_label(GOLD,"Fan control is off.");}
-            section(ui,"Control");
-            segments(ui,&mut s.radiator_target,&["Both","SYS_FAN1","SYS_FAN3"]);
-            segments(ui,&mut s.radiator.mode,&["Motherboard","Fixed speed","Temperature curve"]);
-            match s.radiator.mode{
-                1=>slider(ui,"Fan speed",&mut s.radiator.static_duty,30.0..=100.,1.,"%"),
-                2=>curve_controls(ui,&mut s.radiator,&mut s.curve,&self.data),
-                _=>sub(ui,"Use Identify to hear which fans each header runs. Each test lasts five seconds."),
-            }
-        });
+        if !ready {
+            sub(
+                &mut body,
+                "Update the sensor in Settings to enable speed control.",
+            );
+            return;
+        }
+        let apply = speed_heading(
+            &mut body,
+            RAD,
+            s,
+            &self.live,
+            &self.saved.state,
+            self.armed || self.demo,
+        );
+        ScrollArea::vertical()
+            .id_salt("paired")
+            .show(&mut body, |ui| {
+                ui.set_width(ui.available_width());
+                if !s.automatic_cooling {
+                    ui.colored_label(GOLD, "Fan control is off.");
+                }
+                segments(ui, &mut s.radiator_target, &["Both", "SYS_FAN1", "SYS_FAN3"]);
+                segments(ui, &mut s.radiator.mode, &["Motherboard", "Fixed speed", "Temperature curve"]);
+                match s.radiator.mode {
+                    1 => slider(ui, "Fan speed", &mut s.radiator.static_duty, 30.0..=100., 1., "%"),
+                    2 => curve_controls(ui, &mut s.radiator, &mut s.curve, &self.data),
+                    _ => sub(ui, "Use Identify to hear which fans each header runs. Each test lasts five seconds."),
+                }
+            });
+        if apply {
+            self.apply_speed(RAD);
+        }
     }
     fn cooling(&mut self, ui: &mut Ui, r: Rect, item: &Output, others: &[Output]) {
         let top = r.with_max_y(r.top() + 85.);
@@ -370,7 +449,7 @@ impl App {
                     sub(
                         ui,
                         item.rpm.map_or("No speed reading".into(), |v| {
-                            format!("{v} RPM   ·   {}", fan_mode(item, f))
+                            format!("{v} RPM   ·   {}", fan_mode(item, &self.live))
                         }),
                     );
                 });
@@ -407,6 +486,15 @@ impl App {
             });
         });
         let mut body = panel(ui, r.with_min_y(top.bottom() + 15.), 20., "speed");
+        let apply = !item.read_only
+            && speed_heading(
+                &mut body,
+                id,
+                s,
+                &self.live,
+                &self.saved.state,
+                self.armed || self.demo,
+            );
         let scroll = ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt(("speed", id));
@@ -428,7 +516,6 @@ impl App {
                     "Fan control is off. Turn it on to use these settings.",
                 );
             }
-            section(ui, "Speed control");
             segments(
                 ui,
                 &mut f.mode,
@@ -457,6 +544,9 @@ impl App {
                 }
             }
         });
+        if apply {
+            self.apply_speed(id);
+        }
     }
     fn lighting(&mut self, ui: &mut Ui, r: Rect, item: &Output, others: &[Output]) {
         let s = &mut self.cfg.state;

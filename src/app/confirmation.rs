@@ -206,7 +206,7 @@ impl App {
             self.confirm = false;
         } else if apply {
             self.confirm = false;
-            if self.apply(ctx, &self.cfg.clone(), false) {
+            if self.commit(ctx, &self.cfg.clone(), Commit::Activate) {
                 self.status.flash("Hardware control enabled");
             }
         }

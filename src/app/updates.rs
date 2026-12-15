@@ -37,7 +37,11 @@ impl App {
         if self.setup_pending {
             return Some("Let sensor setup finish before updating.".into());
         }
-        if self.cfg != self.saved || self.profile_edit || !self.rename.is_empty() {
+        if self.cfg != self.saved
+            || self.before_preview.is_some()
+            || self.profile_edit
+            || !self.rename.is_empty()
+        {
             return Some("Save or revert your edits before updating Silah.".into());
         }
         if let Some(p) = self
