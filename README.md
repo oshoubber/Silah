@@ -12,6 +12,7 @@ Control the **Lian Li HydroShift II OLED Curved** on Windows 11. Tune your fans 
 - **Lighting** — Preview effects and adjust color, brightness, speed and direction per device.
 - **Display** — Layer videos, GIFs, artwork and live readings across the front and curved panels.
 - **Profiles** — Switch cooling, lighting and display settings together in one click.
+- **Updates** — Click the arrow beside Settings to download a verified release and restart.
 
 | Cooling | Lighting | Display studio |
 | :---: | :---: | :---: |

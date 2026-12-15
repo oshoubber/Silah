@@ -43,7 +43,7 @@ For independent video checks, place the pinned FFmpeg executable in `third_party
 
 ## Releases
 
-Push a version bump in `Cargo.toml` and `Cargo.lock` to `main`. The [Windows workflow](../.github/workflows/release.yml) runs formatting, tests and Clippy. When the version is newer than every existing version tag, it packages the app, creates `vX.Y.Z` and publishes the EXE, ZIP and checksums. You can also run the workflow manually from GitHub Actions.
+Push a version bump in `Cargo.toml` and `Cargo.lock` to `main`. The [Windows workflow](../.github/workflows/release.yml) runs formatting, tests and Clippy. When the version is newer than every existing version tag, it packages the app, creates `vX.Y.Z` and publishes the EXE, ZIP, checksums and signed update metadata. You can also run the workflow manually from GitHub Actions.
 
 Compare the output of `Get-FileHash dist/Silah.exe` and `Get-FileHash target/portable/Silah-win-x64.zip` with `target/portable/SHA256SUMS.txt` from the same build. Separate builds may differ. The app, CPU service and MSI are unsigned.
 
@@ -63,7 +63,7 @@ The controller, editor and optional NVIDIA temperature reader run as separate pr
 
 The dashboard keeps 40 readings per sensor. While visible, it requests additional samples between control updates. The foreground editor computes one shared 384 × 248 flow texture per refresh. The animation pauses when the editor loses focus, is minimized or Windows animations are disabled.
 
-The optional sensor service publishes CPU temperature and, on separate demand, a timestamped read-only tachometer sample in volatile registry values. Only named motherboard headers with live readings appear in the editor when direct control is off. Silah rejects readings older than 1.8 seconds. The service releases the sensor about 13 seconds after its last request.
+The optional sensor service publishes CPU temperature and, on separate demand, a timestamped read-only tachometer sample in volatile registry values. Only named motherboard headers with live readings appear in the editor when direct control is off. Silah rejects readings older than 1.8 seconds. The service releases the sensor about 13 seconds after its last request. The optional P28 group uses a separate, expiring request from the installing account for IT8696E channels 1 and 3. The service verifies speed commands by reading the hardware mode and duty back.
 
 ## Repository layout
 
@@ -74,3 +74,5 @@ The optional sensor service publishes CPU temperature and, on separate demand, a
 | [scripts/](../scripts/) | Packaging, notice generation, verification and performance checks |
 | [third_party/](../third_party/) | Signed driver installer, licenses and [Windows AccessKit adapter](../third_party/accesskit_winit/README.md) |
 | [docs/](./) | [User guide](guide.md), development notes and screenshots |
+
+See [signed updates](updates.md) for the one-time release key setup, local checks and recovery behavior.

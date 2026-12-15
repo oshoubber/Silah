@@ -62,7 +62,17 @@ jobs:
         if: steps.version.outputs.tag
         run: ./scripts/package.ps1
 
-      - name: Publish the EXE, ZIP and checksums
+      - name: Sign the portable update manifest
+        if: steps.version.outputs.tag
+        env:
+          SILAH_UPDATE_KEY: ${{ secrets.SILAH_UPDATE_KEY }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $version = (Get-Item dist/Silah.exe).VersionInfo.ProductVersion
+          if ("v$version" -ne $env:TAG) { throw 'Unexpected executable version.' }
+          node scripts/sign-update.mjs $env:TAG
+
+      - name: Publish the EXE, ZIP, checksums and signed update
         if: steps.version.outputs.tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,8 +81,8 @@ jobs:
           $version = (Get-Item dist/Silah.exe).VersionInfo.ProductVersion
           if ("v$version" -ne $env:TAG) { throw 'Unexpected executable version.' }
           $notes = @'
-          Download **Silah.exe** for Windows x64, or extract the same executable from **Silah-win-x64.zip**. No installation is required. Both downloads are unsigned. Compare the SHA-256 hash with SHA256SUMS.txt before running.
+          Download **Silah.exe** for Windows x64, or extract the same executable from **Silah-win-x64.zip**. No installation is required. Windows may show an unknown publisher. Silah verifies in-app updates with a signed manifest. Compare the SHA-256 hash with SHA256SUMS.txt before running.
 
           Exit older copies before launching. Review fan assignments before enabling control. The CPU sensor is optional and requires Windows approval.
           '@
-          gh release create $env:TAG dist/Silah.exe target/portable/Silah-win-x64.zip target/portable/SHA256SUMS.txt --title "Silah $version" --notes $notes --generate-notes --target $env:GITHUB_SHA --latest
+          gh release create $env:TAG dist/Silah.exe target/portable/Silah-win-x64.zip target/portable/SHA256SUMS.txt target/portable/update.json target/portable/update.json.sig --title "Silah $version" --notes $notes --generate-notes --target $env:GITHUB_SHA --latest

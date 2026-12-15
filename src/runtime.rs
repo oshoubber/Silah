@@ -34,11 +34,15 @@ pub struct Start {
 pub enum Request {
     Control(Cmd),
     Display(Action),
-    Closed(Option<Draft>),
+    Updater(crate::updater::Action),
+    Ready,
+    Install,
+    Closed(Option<Box<Draft>>),
 }
 #[derive(Serialize, Deserialize)]
-struct Update {
-    data: Snapshot,
+pub struct Update {
+    pub view: crate::updater::View,
+    pub data: Snapshot,
     notice: Option<String>,
 }
 
@@ -56,17 +60,17 @@ pub fn begin() -> io::Result<Start> {
     io::stdin().read_line(&mut line)?;
     Ok(serde_json::from_str(&line)?)
 }
-pub fn subscribe(ctx: Context, notices: Sender<String>) -> Receiver<Snapshot> {
+pub fn subscribe(ctx: Context, notices: Sender<String>) -> Receiver<Update> {
     let (tx, rx) = channel();
     thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
-            let Ok(u) = serde_json::from_str::<Update>(&line) else {
+            let Ok(mut u) = serde_json::from_str::<Update>(&line) else {
                 break;
             };
-            if let Some(s) = u.notice {
+            if let Some(s) = u.notice.take() {
                 let _ = notices.send(s);
             }
-            if tx.send(u.data).is_err() {
+            if tx.send(u).is_err() {
                 return;
             }
             ctx.request_repaint();
@@ -112,7 +116,10 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
     {
         screen = Some(Screen::new(ctrl.snap.clone(), notice(&slot, &wake)));
         if armed {
-            if cfg.disable_l_connect_on_startup {
+            if cfg.disable_l_connect_on_startup
+                && !std::env::args()
+                    .any(|v| matches!(v.as_str(), "--update-start" | "--update-rollback"))
+            {
                 let n = notice(&slot, &wake);
                 thread::spawn(move || {
                     if let Err(e) = platform::lconnect(true) {
@@ -125,6 +132,8 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
             }
         }
     }
+    let (updater, actions) = crate::updater::start(wake.clone(), demo, blocked);
+    let mut ready = false;
     let mut draft = None;
     let mut park = minimized && (armed || demo);
     let receiver = Arc::new(Mutex::new(rx));
@@ -140,6 +149,9 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
         if demo {
             cmd.args(["--demo", "--tray-test"]);
         }
+        if std::env::args().any(|v| v == "--small") {
+            cmd.arg("--small");
+        }
         let mut child = cmd.spawn()?;
         let mut input = child.stdin.take().unwrap();
         send(
@@ -150,8 +162,12 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
             },
         )?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = controller.as_ref().map(|ctrl| {
-            let snap = ctrl.snap.clone();
+        let writer = {
+            let snap = controller
+                .as_ref()
+                .map(|ctrl| ctrl.snap.clone())
+                .unwrap_or_default();
+            let views = updater.view.clone();
             let slot = slot.clone();
             let rx = receiver.clone();
             let done = stop.clone();
@@ -163,12 +179,16 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
                     }
                     let data = snap.lock().unwrap().clone();
                     let notice = slot.lock().unwrap().take();
-                    if send(&mut input, &Update { data, notice }).is_err() || rx.recv().is_err() {
+                    let view = views.lock().unwrap().clone();
+                    if send(&mut input, &Update { data, notice, view }).is_err()
+                        || rx.recv().is_err()
+                    {
                         break;
                     }
                 }
             })
-        });
+        };
+        let mut install = false;
         let mut closed = false;
         for line in io::BufReader::new(child.stdout.take().unwrap())
             .lines()
@@ -178,8 +198,25 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
                 continue;
             };
             match msg {
+                Request::Updater(a) => {
+                    let _ = actions.send(a);
+                }
+                Request::Ready if !ready => {
+                    ready = true;
+                    crate::updater::handoff::startup_ready();
+                }
+                Request::Install
+                    if ready
+                        && matches!(
+                            updater.view.lock().unwrap().phase,
+                            crate::updater::Phase::Restarting
+                        ) =>
+                {
+                    install = true;
+                    break;
+                }
                 Request::Closed(value) => {
-                    draft = value;
+                    draft = value.map(|d| *d);
                     closed = true;
                     break;
                 }
@@ -204,14 +241,29 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
         }
         stop.store(true, std::sync::atomic::Ordering::Release);
         let _ = wake.try_send(());
-        if let Some(w) = writer {
-            let _ = w.join();
-        }
         let status = child.wait()?;
+        let _ = writer.join();
         if let Some(ctrl) = &controller {
             let _ = ctrl.tx.send(Cmd::Jog(0, 0));
         }
-        if !closed && !status.success() && armed {
+        if !ready && std::env::args().any(|a| a == "--update-start") {
+            return Err(io::Error::other(
+                "The updated editor did not finish starting.",
+            ));
+        }
+        if install {
+            if !status.success() || controller.as_ref().is_some_and(|ctrl| !ctrl.can_restart()) {
+                updater.fail("Silah kept running because the editor or cooling controller wasn’t ready. Check the readings and retry.".into());
+            } else if let Err(e) = updater.install() {
+                updater.fail(format!("Couldn’t restart Silah. {e}"));
+            } else {
+                break;
+            }
+            park = false;
+            continue;
+        }
+        let _ = actions.send(crate::updater::Action::Cancel);
+        if !closed && !status.success() && (armed || demo) {
             *slot.lock().unwrap() =
                 Some("Editor closed unexpectedly. Hardware control continued.".into());
         } else if draft.is_none() {

@@ -234,7 +234,8 @@ impl App {
             .fans
             .iter()
             .filter(|f| devices::active(f) && f.id != PUMP)
-            .count();
+            .count()
+            .saturating_sub(usize::from(s.header_rpm.iter().all(Option::is_some)));
         for (i, (name, value)) in [
             (
                 "Cooling",

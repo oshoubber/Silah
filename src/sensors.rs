@@ -24,7 +24,7 @@ use windows_sys::{
 
 pub mod board;
 
-// Demand events carry no payload, paths, bus addresses, commands or settings.
+// Demand events themselves carry no payload, paths, bus addresses, commands or settings.
 fn signal(name: *const u16) -> bool {
     unsafe {
         let wake = OpenEventW(EVENT_MODIFY_STATE, 0, name);
@@ -47,6 +47,49 @@ pub fn supports_fan_samples() -> bool {
     }
 }
 
+pub fn header_status() -> Option<[u8; 2]> {
+    let mut word = 0u64;
+    let mut len = 8;
+    unsafe {
+        let result = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            sensor_wire::KEY,
+            sensor_wire::STATUS,
+            RRF_RT_REG_QWORD | RRF_SUBKEY_WOW6464KEY,
+            null_mut(),
+            (&mut word as *mut u64).cast(),
+            &mut len,
+        );
+        if result != ERROR_SUCCESS || len != 8 {
+            return None;
+        }
+        sensor_wire::unpack(word, GetTickCount64(), 1800)
+    }
+}
+pub fn request_headers(duties: [u8; 2]) -> bool {
+    let path: Vec<u16> = sensor_wire::USER_KEY.encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut key = null_mut();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            null_mut(),
+            REG_OPTION_VOLATILE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            null_mut(),
+            &mut key,
+            null_mut(),
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let data = sensor_wire::pack(GetTickCount64(), duties).to_le_bytes();
+        let result = RegSetValueExW(key, sensor_wire::REQUEST, 0, REG_QWORD, data.as_ptr(), 8);
+        RegCloseKey(key);
+        result == ERROR_SUCCESS && signal(sensor_wire::FAN_WAKE) && signal(sensor_wire::WAKE)
+    }
+}
 pub fn fan_sample() -> Option<sensor_wire::FanSample> {
     if !signal(sensor_wire::FAN_WAKE) || !signal(sensor_wire::WAKE) {
         return None;

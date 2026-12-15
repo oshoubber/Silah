@@ -24,10 +24,12 @@ mod devices;
 mod feedback;
 mod pacing;
 mod preferences;
+mod updates;
 const TABS: [&str; 5] = ["Dashboard", "Cooling", "Lighting", "Display", "Settings"];
 
 pub struct App {
-    updates: Option<Receiver<Snapshot>>,
+    updates: Option<Receiver<runtime::Update>>,
+    updater: updates::Editor,
     tray: Option<Tray>,
     panel: bool,
     cfg: Settings,
@@ -218,6 +220,7 @@ impl App {
         let renderer = String::new();
         Self {
             updates: None,
+            updater: Default::default(),
             tray,
             panel: start.is_some(),
             saved,
@@ -280,7 +283,7 @@ impl App {
             }
             self.last = Instant::now();
         }
-        if !self.demo {
+        if self.panel {
             self.updates = Some(runtime::subscribe(ctx.clone(), self.tx.clone()));
         }
         let img = eframe::icon_data::from_png_bytes(crate::ICON).unwrap();
@@ -494,6 +497,7 @@ impl App {
                 self.go(i)
             }
         }
+        self.update_badge(ui, right);
         p.vline(right - 147., 25.0..=49., (1., LINE));
         let (c, mode) = if self.demo {
             (BLUE, "Simulated readings")
@@ -717,12 +721,18 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         if self.panel {
+            if self.updater.install && self.update_blocker().is_none() {
+                runtime::request(Request::Install);
+                return;
+            }
             let resume =
                 self.can_park() && self.has_tray() && !platform::EXIT.load(Ordering::Acquire);
-            runtime::request(Request::Closed(resume.then(|| Draft {
-                cfg: std::mem::take(&mut self.cfg),
-                tab: self.tab,
-                profile_edits: std::mem::take(&mut self.profile_edits),
+            runtime::request(Request::Closed(resume.then(|| {
+                Box::new(Draft {
+                    cfg: std::mem::take(&mut self.cfg),
+                    tab: self.tab,
+                    profile_edits: std::mem::take(&mut self.profile_edits),
+                })
             })));
         }
     }
@@ -752,6 +762,7 @@ impl eframe::App for App {
         self.clock.refresh(frame);
         // Keep active cooling reachable via the taskbar if Explorer is unavailable.
         if self.armed
+            && !self.updater.install
             && self.tray.is_none()
             && ctx.input(|i| i.viewport().close_requested())
             && !platform::EXIT.load(Ordering::Acquire)
@@ -767,7 +778,12 @@ impl eframe::App for App {
             self.command(Cmd::Observe(observe));
         }
         if let Some(rx) = &self.updates {
-            while let Ok(s) = rx.try_recv() {
+            while let Ok(update) = rx.try_recv() {
+                self.updater.receive(update.view);
+                if self.demo {
+                    continue;
+                }
+                let s = update.data;
                 if s.sample != self.data.sample {
                     dashboard::record(&mut self.history, &s);
                     self.last = Instant::now();
@@ -792,11 +808,15 @@ impl eframe::App for App {
         }
         if (self.armed || self.demo)
             && !self.confirm
+            && !self.updater.open()
             && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S))
         {
             self.save_changes(ctx);
         }
-        if !self.confirm && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+        if !self.confirm
+            && !self.updater.open()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
+        {
             self.command(Cmd::Refresh);
             self.studio.clear_textures();
             self.status.flash("Refreshing devices and media…");
@@ -809,12 +829,15 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         shell::pointer::update(&ctx);
-        shell::set_caption_state(self.confirm, ctx.zoom_factor());
+        shell::set_caption_state(self.confirm || self.updater.open(), ctx.zoom_factor());
         CentralPanel::no_frame().show(ui, |ui| {
             let r = ui.max_rect();
             let radius = shell::corner_radius(&ctx);
             crate::glass::advance(ui);
             pane(ui, r, radius, -1.);
+            if self.updater.open() {
+                ui.disable();
+            }
             self.chrome(ui, r);
             if self.demo && ctx.input(|i| i.focused) {
                 ctx.request_repaint_after(
@@ -865,6 +888,13 @@ impl eframe::App for App {
                 self.studio.jog = jog;
             }
         });
+        if self.updater.open() {
+            self.update_modal(&ctx);
+        }
+        if self.panel && !self.updater.ready {
+            self.updater.ready = true;
+            runtime::request(Request::Ready);
+        }
     }
 }
 fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
@@ -1309,6 +1339,107 @@ mod ui_tests {
         assert_eq!(p.app.cfg.state.lighting_assignments[RING].effect, 1);
         p.app.restore();
         assert_eq!(p.app.cfg, p.app.saved);
+    }
+    #[test]
+    fn radiator_and_update_notice_fit_compact_and_scaled_editors() {
+        for (width, height, scale) in [(980., 650., 1.), (990., 660., 1.25), (1240., 810., 2.)] {
+            let mut p = Preview::new();
+            p.app.data.fans.retain(|o| o.id != P28);
+            for id in HEADERS {
+                p.app.data.fans.push(Output {
+                    id: id.into(),
+                    read_only: true,
+                    rpm: Some(1100),
+                    ..Default::default()
+                });
+            }
+            p.app.data.header_rpm = [Some(770), Some(1094)];
+            p.app.data.header_status = Some([1, 2]);
+            p.app.fan = RAD.into();
+            p.app.tab = 1;
+            p.app.updater.receive(crate::updater::View {
+                automatic: true,
+                version: Some("8.0.2".into()),
+                phase: crate::updater::Phase::Available,
+            });
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut out = p.ctx.run_ui(input, |ui| {
+                CentralPanel::no_frame().show(ui, |ui| {
+                    let r = ui.max_rect();
+                    p.app.chrome(ui, r);
+                    let mut page = split(
+                        ui,
+                        Rect::from_min_max(pos2(28., 141.), r.max - vec2(28., 46.)),
+                        1,
+                    );
+                    p.app.devices(&mut page, false);
+                });
+            });
+            out.textures_delta.clear();
+            let mut labels = vec![];
+            for shape in &out.shapes {
+                if let Shape::Text(t) = &shape.shape {
+                    let name = t.galley.text();
+                    if name.contains("Board ")
+                        || matches!(
+                            name,
+                            "P28 radiator"
+                                | "Identify"
+                                | "Fixed speed"
+                                | "Temperature curve"
+                                | "SYS_FAN1"
+                                | "SYS_FAN3"
+                        )
+                    {
+                        assert!(
+                            shape
+                                .clip_rect
+                                .expand(1.)
+                                .contains_rect(Rect::from_min_size(t.pos, t.galley.size())),
+                            "Clipped {name} at {width}x{scale}"
+                        );
+                    }
+                    labels.push(name);
+                }
+            }
+            assert_eq!(labels.iter().filter(|s| **s == "Identify").count(), 2);
+            for label in [
+                "P28 radiator",
+                "770   /   1094 RPM",
+                "Fixed speed",
+                "Temperature curve",
+                "SYS_FAN1",
+                "SYS_FAN3",
+            ] {
+                assert!(
+                    labels.contains(&label),
+                    "Missing {label} at {width} {labels:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn update_defers_for_current_and_parked_drafts_or_setup() {
+        let mut p = Preview::two_profiles();
+        assert!(p.app.update_blocker().is_none());
+        p.app.cfg.state.screen_brightness = 31;
+        assert!(p.app.update_blocker().is_some());
+        p.app.switch_profile(&p.ctx, 1);
+        assert!(p.app.update_blocker().is_some());
+        p.app.switch_profile(&p.ctx, 0);
+        assert_eq!(p.app.cfg.state.screen_brightness, 31);
+        p.app.restore();
+        assert!(p.app.update_blocker().is_none());
+        p.app.setup_pending = true;
+        assert!(p.app.update_blocker().is_some());
     }
     #[test]
     fn named_radiator_banks_fit_beside_three_usb_groups_without_controls() {

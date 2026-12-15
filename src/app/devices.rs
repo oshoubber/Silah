@@ -17,11 +17,27 @@ fn visible(s: &Snapshot, lighting: bool, all: bool) -> Vec<Output> {
             })
             .collect()
     } else {
-        s.fans
-            .iter()
-            .filter(|f| all || active(f))
-            .cloned()
-            .collect()
+        let mut items = Vec::new();
+        let mut grouped = false;
+        for f in s.fans.iter().filter(|f| all || active(f)) {
+            if s.header_rpm.iter().any(Option::is_some)
+                && f.read_only
+                && HEADERS.contains(&f.id.as_str())
+            {
+                if !grouped {
+                    items.push(Output {
+                        id: RAD.into(),
+                        name: "P28 radiator".into(),
+                        rpm: s.header_rpm[0].or(s.header_rpm[1]),
+                        read_only: true,
+                    });
+                    grouped = true;
+                }
+            } else {
+                items.push(f.clone());
+            }
+        }
+        items
     }
 }
 fn fan_mode(item: &Output, f: Fan) -> String {
@@ -60,7 +76,7 @@ impl App {
         let count = if lighting {
             items.len()
         } else {
-            self.data.fans.len() - idle
+            items.iter().filter(|f| active(f)).count()
         };
         let s = &self.cfg.state;
         let current = if lighting {
@@ -160,6 +176,12 @@ impl App {
                             .get(id)
                             .map_or("Device default", |l| EFFECTS[l.effect.min(7) as usize])
                             .to_owned()
+                    } else if item.id == RAD {
+                        let labels = self
+                            .data
+                            .header_rpm
+                            .map(|v| v.map_or("—".to_owned(), |x| x.to_string()));
+                        format!("{}   /   {} RPM", labels[0], labels[1])
                     } else {
                         format!(
                             "{}   ·   {}",
@@ -216,9 +238,77 @@ impl App {
         let active = items.remove(i);
         if lighting {
             self.lighting(ui, main, &active, &items)
+        } else if active.id == RAD {
+            self.radiator(ui, main)
         } else {
             self.cooling(ui, main, &active, &items)
         }
+    }
+    fn radiator(&mut self, ui: &mut Ui, r: Rect) {
+        let top = r.with_max_y(r.top() + 125.);
+        let mut header = panel(ui, top, 16., "radiator");
+        header.spacing_mut().item_spacing.y = 6.;
+        let s = &mut self.cfg.state;
+        header.horizontal(|ui| {
+            ui.heading("P28 radiator");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                control(ui, &mut s.automatic_cooling, "Fan control");
+            });
+        });
+        let ready = self.data.header_status.is_some();
+        header.columns(2, |cols| {
+            for (i, ui) in cols.iter_mut().enumerate() {
+                let rpm = self.data.header_rpm[i];
+                let mode = match self.data.header_status.map(|v| v[i]) {
+                    Some(1) => "Board auto".into(),
+                    Some(2) => "Board manual".into(),
+                    Some(3) => "Control failed".into(),
+                    Some(n @ 30..=100) => format!("Silah {n}%"),
+                    _ => "Monitoring".into(),
+                };
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 90.).max(135.));
+                        section(ui, if i == 0 { "SYS_FAN1" } else { "SYS_FAN3" });
+                        sub(
+                            ui,
+                            format!(
+                                "{}   ·   {mode}",
+                                rpm.map_or("—".into(), |n| format!("{n} RPM"))
+                            ),
+                        );
+                    });
+                    if enabled_button(ui, "Identify", ready && rpm.is_some() && self.armed)
+                        .on_hover_text("Run just this header at full speed for five seconds")
+                        .clicked()
+                    {
+                        runtime::request(Request::Control(Cmd::Identify(HEADERS[i].to_owned())));
+                    }
+                });
+            }
+        });
+        let mut body = panel(
+            ui,
+            r.with_min_y(top.bottom() + 15.),
+            18.,
+            "radiator-settings",
+        );
+        ScrollArea::vertical().id_salt("paired").show(&mut body,|ui|{
+            ui.set_width(ui.available_width());
+            if !ready{
+                sub(ui,"Update the sensor in Settings to enable speed control.");
+                return;
+            }
+            if !s.automatic_cooling{ui.colored_label(GOLD,"Fan control is off.");}
+            section(ui,"Control");
+            segments(ui,&mut s.radiator_target,&["Both","SYS_FAN1","SYS_FAN3"]);
+            segments(ui,&mut s.radiator.mode,&["Motherboard","Fixed speed","Temperature curve"]);
+            match s.radiator.mode{
+                1=>slider(ui,"Fan speed",&mut s.radiator.static_duty,30.0..=100.,1.,"%"),
+                2=>curve_controls(ui,&mut s.radiator,&mut s.curve,&self.data),
+                _=>sub(ui,"Use Identify to hear which fans each header runs. Each test lasts five seconds."),
+            }
+        });
     }
     fn cooling(&mut self, ui: &mut Ui, r: Rect, item: &Output, others: &[Output]) {
         let top = r.with_max_y(r.top() + 85.);

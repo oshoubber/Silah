@@ -22,6 +22,8 @@ pub enum Cmd {
     Observe(bool),
     Identify(String),
     Jog(u8, u8),
+    #[serde(skip)]
+    CanRestart(SyncSender<bool>),
     Stop,
 }
 pub struct Controller {
@@ -41,6 +43,11 @@ fn next_read(now: Instant, poll: Instant, interval: Duration) -> Instant {
     }
 }
 impl Controller {
+    pub fn can_restart(&self) -> bool {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.tx.send(Cmd::CanRestart(tx)).is_ok()
+            && rx.recv_timeout(Duration::from_secs(4)).unwrap_or(false)
+    }
     pub fn start(ctx: SyncSender<()>, blocked: bool, state: State, notice: Notice) -> Self {
         let (tx, rx) = channel();
         let snap = Arc::new(Mutex::new(Snapshot {
@@ -82,6 +89,7 @@ impl Controller {
                                 initial = true;
                             }
                             cooling.apply(&s, &readings, &notice);
+                            cooling.radiator.sync(&s, &readings, &notice);
                             if initial {
                                 cooling.lights(&s, &notice);
                                 initial = false
@@ -111,6 +119,13 @@ impl Controller {
                             }
                             wake = wake.min(rgb);
                         }
+                        if let Some((_, until)) = cooling.radiator.test {
+                            wake = wake.min(until);
+                            if now >= until {
+                                cooling.radiator.test = None;
+                                poll = now;
+                            }
+                        }
                         if let Some((_, until)) = &cooling.identifying {
                             wake = wake.min(*until);
                             if now >= *until {
@@ -128,6 +143,13 @@ impl Controller {
                     match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
                         Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => continue,
+                        Ok(Cmd::CanRestart(reply)) => {
+                            // Evaluated by the owner between polls. Never interrupt an
+                            // identification pulse, jog, or unconfirmed cooling output.
+                            let ok = blocked
+                                || (readings.sample != 0 && cooling.restart_ready(&readings, &s));
+                            let _ = reply.try_send(ok);
+                        }
                         Ok(Cmd::Observe(enabled)) => {
                             observe = enabled;
                         }
@@ -142,6 +164,7 @@ impl Controller {
                         ),
                         Ok(Cmd::Sync(next)) => {
                             if s.curve != next.curve {
+                                cooling.radiator.ramp = Ramp::default();
                                 for (_, r) in cooling.ramps.values_mut() {
                                     *r = Ramp::default()
                                 }
@@ -153,7 +176,16 @@ impl Controller {
                             poll = Instant::now();
                         }
                         Ok(Cmd::Identify(id)) => {
-                            if id != PUMP
+                            if let Some(slot) = HEADERS.iter().position(|h| *h == id)
+                                && s.paired()
+                                && readings.header_rpm[slot].is_some()
+                                && readings.header_status.is_some()
+                            {
+                                cooling.radiator.test =
+                                    Some((slot, Instant::now() + Duration::from_secs(5)));
+                                poll = Instant::now();
+                                notice("Identifying for five seconds".into());
+                            } else if id != PUMP
                                 && cooling.identifying.is_none()
                                 && readings
                                     .fans
@@ -217,8 +249,75 @@ impl Drop for Controller {
     }
 }
 #[derive(Default)]
+struct Radiator {
+    last: Option<(Fan, u8)>,
+    ramp: Ramp,
+    test: Option<(usize, Instant)>,
+    active: bool,
+}
+impl Radiator {
+    fn desired(&mut self, s: &State, data: &Snapshot) -> [u8; 2] {
+        let mut pair = [0; 2];
+        if !s.paired() || data.header_status.is_none() {
+            self.last = None;
+            self.ramp = Ramp::default();
+            self.test = None;
+            return pair;
+        }
+        let spec = (s.radiator, s.radiator_target);
+        if self.last != Some(spec) || !s.automatic_cooling {
+            self.ramp = Ramp::default();
+            self.last = Some(spec);
+        }
+        if s.automatic_cooling && matches!(s.radiator.mode, 1 | 2) {
+            if let Some(v) = self.ramp.next(s.radiator, s, data.temp(s.radiator.source)) {
+                self.ramp.last = Some(v);
+            }
+            let duty = self
+                .ramp
+                .last
+                .unwrap_or(100.)
+                .round()
+                .clamp(crate::sensor_wire::MIN_DUTY as f32, 100.) as u8;
+            for (i, x) in pair.iter_mut().enumerate() {
+                if s.radiator_target == 0 || s.radiator_target == i as u8 + 1 {
+                    *x = duty;
+                }
+            }
+        }
+        if let Some((slot, _)) = self.test {
+            pair[slot] = 100;
+        }
+        for (i, x) in pair.iter_mut().enumerate() {
+            if data.header_rpm[i].is_none() {
+                *x = 0;
+            }
+        }
+        pair
+    }
+    fn sync(&mut self, s: &State, data: &Snapshot, note: &Notice) {
+        let duty = self.desired(s, data);
+        let active = duty != [0; 2];
+        if active || self.active {
+            if crate::sensors::request_headers(duty) {
+                self.active = active;
+            } else {
+                note("Could not send the radiator speed to Silah CPU Sensor.".into());
+            }
+        }
+    }
+}
+impl Drop for Radiator {
+    fn drop(&mut self) {
+        if self.active {
+            crate::sensors::request_headers([0; 2]);
+        }
+    }
+}
+#[derive(Default)]
 struct Devices {
     board: Option<Board>,
+    radiator: Radiator,
     tried_board: bool,
     pump: Option<Usb>,
     p28: Option<Usb>,
@@ -230,6 +329,30 @@ struct Devices {
     last_lights: BTreeMap<String, Light>,
 }
 impl Devices {
+    fn restart_ready(&self, snap: &Snapshot, state: &State) -> bool {
+        if self.identifying.is_some() || self.radiator.test.is_some() || self.jog.is_some() {
+            return false;
+        }
+        if self.radiator.active
+            && !snap
+                .header_status
+                .is_some_and(|pair| pair.iter().all(|v| matches!(v, 1 | 2 | 30..=100)))
+        {
+            return false;
+        }
+        if state.automatic_cooling
+            && state
+                .fan_assignments
+                .get(PUMP)
+                .is_some_and(|f| matches!(f.mode, 1 | 2))
+            && (!snap.telemetry || snap.pump.unwrap_or(0) == 0 || snap.liquid.is_none())
+        {
+            return false;
+        }
+        self.ramps.iter().all(|(id, (_, ramp))| {
+            ramp.last.is_some() && snap.fans.iter().any(|f| &f.id == id && f.rpm.is_some())
+        })
+    }
     fn stop_motor(&mut self) {
         if let Some((m, _)) = self.jog.take()
             && let Some(p) = &self.pump
@@ -294,6 +417,8 @@ impl Devices {
             self.board = None;
             self.ramps.retain(|id, _| !id.starts_with("/lpc/"));
         }
+        s.header_status = None;
+        s.header_rpm = [None; 2];
         s.needs_sensor_update = false;
         if self.board.is_none()
             && state
@@ -302,6 +427,11 @@ impl Devices {
                 .any(|(k, v)| k.starts_with("/lpc/") && !v.trim().is_empty())
         {
             if let Some(sample) = crate::sensors::fan_sample() {
+                if sample.chip == 0x8696 && state.paired() {
+                    s.header_status = crate::sensors::header_status();
+                    s.needs_sensor_update = s.header_status.is_none();
+                    s.header_rpm = [sample.rpm[1], sample.rpm[3]];
+                }
                 crate::sensors::board::add_readings(state, sample, &mut s.fans);
             } else if s.cpu_source == "Silah CPU Sensor" {
                 s.needs_sensor_update = !crate::sensors::supports_fan_samples();
@@ -494,4 +624,78 @@ fn monitored_fans_cannot_reactivate_saved_duties() {
     let fail: Notice = Box::new(|msg| panic!("Unexpected control attempt {msg}"));
     device.apply(&state, &snapshot, &fail);
     assert!(device.ramps.is_empty());
+}
+#[test]
+fn radiator_follows_only_explicit_group_choices() {
+    let mut cfg = State {
+        automatic_cooling: true,
+        ..Default::default()
+    };
+    for (i, k) in HEADERS.iter().enumerate() {
+        cfg.fan_aliases
+            .insert(k.to_string(), format!("P28 {}", i + 1));
+        cfg.fan_assignments.insert(
+            k.to_string(),
+            Fan {
+                mode: 1,
+                static_duty: 25.,
+                ..Default::default()
+            },
+        );
+    }
+    let mut d = Snapshot {
+        header_status: Some([1, 2]),
+        header_rpm: [Some(775), Some(1078)],
+        ..Default::default()
+    };
+    let mut r = Radiator::default();
+    assert_eq!(r.desired(&cfg, &d), [0, 0]);
+    r.test = Some((1, Instant::now()));
+    assert_eq!(r.desired(&cfg, &d), [0, 100]);
+    r.test = None;
+    cfg.radiator = Fan {
+        mode: 1,
+        static_duty: 55.,
+        ..Default::default()
+    };
+    assert_eq!(r.desired(&cfg, &d), [55, 55]);
+    cfg.radiator_target = 1;
+    assert_eq!(r.desired(&cfg, &d), [55, 0]);
+    cfg.radiator_target = 2;
+    assert_eq!(r.desired(&cfg, &d), [0, 55]);
+    cfg.radiator.mode = 2;
+    assert_eq!(r.desired(&cfg, &d), [0, 100]);
+    d.header_rpm[1] = None;
+    assert_eq!(r.desired(&cfg, &d), [0, 0]);
+    cfg.automatic_cooling = false;
+    assert_eq!(r.desired(&cfg, &d), [0, 0]);
+}
+#[test]
+fn update_waits_for_cooling_and_identify() {
+    let mut state = State {
+        automatic_cooling: true,
+        ..Default::default()
+    };
+    state.fan_assignments.insert(
+        PUMP.into(),
+        Fan {
+            mode: 2,
+            ..Default::default()
+        },
+    );
+    let mut sample = Snapshot::default();
+    let mut d = Devices::default();
+    assert!(!d.restart_ready(&sample, &state));
+    sample.pump = Some(1900);
+    sample.telemetry = true;
+    sample.liquid = Some(31.);
+    assert!(d.restart_ready(&sample, &state));
+    d.radiator.test = Some((1, Instant::now()));
+    assert!(!d.restart_ready(&sample, &state));
+    d.radiator.test = None;
+    d.jog = Some((1, Instant::now()));
+    assert!(!d.restart_ready(&sample, &state));
+    d.jog = None;
+    sample.pump = Some(0);
+    assert!(!d.restart_ready(&sample, &state));
 }

@@ -14,6 +14,12 @@
 
 To explore the interface with simulated readings, run `Silah.exe --demo`.
 
+## Updating Silah
+
+When a new version is available, click the download arrow next to Settings. Silah verifies the download and reopens in place. Finish any sensor setup and save or revert edits in each profile first. The sensor installer runs separately, only when you request it.
+
+Open **Settings → About Silah** to check now or turn off daily checks. If Windows blocks the update, exit Silah and put the EXE in a folder you can write to.
+
 ## Supported hardware
 
 | Device | Controls |
@@ -33,6 +39,14 @@ Choose an output, then select **Device default**, **Fixed speed** or **Temperatu
 - **Ports with no RPM** includes stopped fans and unoccupied ports. Silah keeps assignments for disconnected devices.
 - The pump and radiator fans report separately. A P28 USB receiver reports one speed for its group. For fans wired to the motherboard, Silah also shows live RPM for named X870E AORUS MASTER headers saved in your profile. Each header reports one speed, even with several fans attached.
 - **Settings → Sensors and fans → Advanced cooling** controls the update interval, temperature threshold and speed change limit. After three consecutive missing readings, Silah requests full speed for the affected managed curve.
+
+### P28 radiator
+
+On the X870E AORUS MASTER with IT8696E, profiles with both supported system fan headers named P28 get one **P28 radiator** row. The two readings represent separate tachometer inputs. Silah cannot tell which side of the radiator they run or how many fans share a cable.
+
+Leave **Motherboard** selected to keep the existing settings. Use **Identify** on one header at a time. Select **Both** only if both headers run the intended fans. Choose **Fixed speed** or **Temperature curve**, turn on **Fan control**, and click **Save**. The normal tray app restores that choice at sign-in. These two headers use Silah CPU Sensor, so leave the separate advanced motherboard switch off.
+
+The service accepts speeds from 30% to 100% for these two outputs from the installing Windows account. It attempts to restore the original settings on release, shutdown, or after 12 seconds without a fresh request. An older sensor can show RPM without supporting speed changes. Use **Update sensor** in Settings to upgrade.
 
 ### Motherboard headers
 

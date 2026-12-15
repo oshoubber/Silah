@@ -215,7 +215,7 @@ fn client_hit(point: POINT, window: WindowMetrics) -> Option<u32> {
         return Some(if maximize { HTMAXBUTTON } else { HTCLIENT });
     }
     if (11.0..63.0).contains(&y)
-        && ((x - from_right).abs() <= 518. || (149.0..=197.0).contains(&from_right))
+        && ((x - from_right).abs() <= 518. || (149.0..=234.0).contains(&from_right))
     {
         return Some(HTCLIENT);
     }
@@ -517,7 +517,7 @@ mod tests {
                 ((617, 37), HTCLIENT),
                 ((695, 37), HTCLIENT),
                 ((696, 37), HTCLIENT),
-                ((800, 37), HTCAPTION),
+                ((800, 37), HTCLIENT),
                 ((822, 37), HTCLIENT),
                 ((880, 37), HTCLIENT),
                 ((922, 37), HTMAXBUTTON),

@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Optional Silah CPU Sensor service. Only the Windows service manager can
 //! start this entry point. It has no command parser, UI, network or plugins.
+mod header_service;
 mod ite;
 mod pawn;
 mod sensor_wire;
@@ -141,7 +142,8 @@ fn fan_bytes(sample: Option<&sensor_wire::FanSample>, now: u64) -> [u8; sensor_w
 
 #[derive(Default)]
 struct FanMonitor {
-    reader: Option<ite::Reader>,
+    reader: Option<ite::Drive>,
+    owner: Option<Vec<u16>>,
     next_open: u64,
     until: u64,
     next_sample: u64,
@@ -160,10 +162,19 @@ impl FanMonitor {
         }
         self.next_sample = now + 950;
         if self.reader.is_none() && now >= self.next_open {
-            self.reader = ite::Reader::open();
+            self.reader = ite::Drive::open();
             self.next_open = now + 10000;
         }
-        let sample = self.reader.as_ref().and_then(ite::Reader::sample);
+        let sample = self.reader.as_ref().and_then(|d| d.reader.sample());
+        if let (Some(reader), Some(owner)) = (&mut self.reader, &self.owner) {
+            let request = header_service::read(owner, now);
+            let rpm = sample.as_ref().map_or([None; 6], |s| s.rpm);
+            let result = header_service::update(reader, request, rpm);
+            let data = sensor_wire::pack(now, result).to_le_bytes();
+            unsafe {
+                RegSetValueExW(key.0, sensor_wire::STATUS, 0, REG_QWORD, data.as_ptr(), 8);
+            }
+        }
         let bytes = fan_bytes(sample.as_ref(), now);
         // A failed fan read must not interrupt CPU temperature monitoring.
         unsafe {
@@ -238,7 +249,10 @@ fn monitor(
             1 => {}
             _ => return Err(unsafe { GetLastError() }),
         }
-        let mut fans = FanMonitor::default();
+        let mut fans = FanMonitor {
+            owner: header_service::owner_key(),
+            ..Default::default()
+        };
         let mut cpu = None;
         let mut next_open = 0;
         let mut misses = 0;

@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-param()
+param([switch]$StageOnly)
 $ErrorActionPreference = 'Stop'
 $prior = $env:SILAH_SENSOR_MSI
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
@@ -51,6 +51,10 @@ try {
     Get-FileHash -LiteralPath $staged,$zip | ForEach-Object {
         "$($_.Hash)  $(Split-Path -Leaf $_.Path)"
     } | Set-Content -LiteralPath (Join-Path $internal 'SHA256SUMS.txt') -Encoding ascii
+    if ($StageOnly) {
+        Get-Item -LiteralPath $staged,$zip | Select-Object FullName,Length
+        return
+    }
     # Never replace a running controller's editor or GPU child.
     if (Get-Process -Name Silah -ErrorAction SilentlyContinue | Where-Object Path -eq $local) {
         throw "Exit Silah from Settings before updating $local."

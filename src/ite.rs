@@ -1,5 +1,5 @@
 //! Fixed tachometer reads for the primary ITE chip on the X870E AORUS MASTER.
-//! No secondary controller probe or fan mode, PWM or speed commands here.
+//! Direct controls and the service share the same save and restore logic.
 use crate::pawn::{Pawn, with_bus};
 use crate::sensor_wire::FanSample;
 use std::{ffi::CStr, thread, time::Duration};
@@ -149,6 +149,90 @@ impl Reader {
                 rpm,
             })
         })?
+    }
+}
+
+pub const MODE: [u8; 6] = [21, 22, 23, 127, 167, 175];
+pub const PWM: [u8; 6] = [99, 107, 115, 123, 163, 171];
+
+impl Reader {
+    fn set(&self, reg: u8, v: u8) -> Option<()> {
+        self.port.put(self.base + 5, reg)?;
+        self.port.put(self.base + 6, v)?;
+        (self.read(reg)? == v).then_some(())
+    }
+}
+pub struct Drive {
+    pub reader: Reader,
+    pub saved: [Option<(u8, u8)>; 6],
+}
+impl Drive {
+    pub fn open() -> Option<Self> {
+        Some(Self {
+            reader: Reader::open()?,
+            saved: [None; 6],
+        })
+    }
+    fn restore(&mut self, i: usize) -> Option<()> {
+        if let Some((mode, pwm)) = self.saved[i] {
+            self.reader.set(PWM[i], pwm)?;
+            self.reader.set(MODE[i], mode)?;
+            self.saved[i] = None;
+        }
+        Some(())
+    }
+    pub fn duty(&mut self, i: usize, value: Option<f32>) -> bool {
+        with_bus(w!("Global\\Access_ISABUS.HTP.Method"), || {
+            self.reader.valid()?;
+            let Some(duty) = value else {
+                return self.restore(i);
+            };
+            if self.saved[i].is_none() {
+                self.reader.tach(i)?;
+                if self.reader.read(12)? & MASK[i] != MASK[i]
+                    || i < 3 && self.reader.read(19)? & (1 << i) == 0
+                {
+                    return None;
+                }
+                self.saved[i] = Some((self.reader.read(MODE[i])?, self.reader.read(PWM[i])?));
+            }
+            let mode = if self.reader.chip == 0x8689 {
+                127
+            } else {
+                self.saved[i]?.0 & 127
+            };
+            let speed = if self.reader.tach(i).is_some() {
+                (2.55 * duty.clamp(20., 100.)).round() as u8
+            } else {
+                255
+            };
+            // Stage duty before switching out of automatic control. Roll back a failed pair.
+            if self
+                .reader
+                .set(PWM[i], speed)
+                .and_then(|()| self.reader.set(MODE[i], mode))
+                .is_none()
+            {
+                self.restore(i)?;
+                return None;
+            }
+            Some(())
+        })
+        .flatten()
+        .is_some()
+    }
+}
+impl Drop for Drive {
+    fn drop(&mut self) {
+        for i in 0..6 {
+            if self.saved[i].is_some() {
+                for _ in 0..3 {
+                    if self.duty(i, None) {
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 

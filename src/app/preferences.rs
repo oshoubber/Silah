@@ -9,7 +9,7 @@ impl App {
         } else if crate::setup::available() || self.demo {
             let (text, action) = if upgrade {
                 (
-                    "Update Silah CPU Sensor to read saved motherboard fan speeds.",
+                    "Update Silah CPU Sensor for motherboard RPM and optional P28 control.",
                     "Update sensor",
                 )
             } else {
@@ -75,7 +75,7 @@ impl App {
             if self.data.needs_sensor_update || (!installed && self.data.cpu.is_none()) {
                 self.sensor_setup(ui,self.data.needs_sensor_update);
                 ui.collapsing("What changes on this PC?", |ui| {
-                    sub(ui, "The service reads CPU temperature and supported motherboard fan RPM. It cannot change speeds. Setup adds the signed PawnIO driver if needed.");
+                    sub(ui, "The service reads CPU temperature and supported motherboard fan RPM. It also supports optional P28 speed control on two system fan headers. Setup adds the signed PawnIO driver if needed.");
                     sub(ui, "The service stops reading when Silah exits. Remove Silah CPU Sensor in Windows Settings to uninstall it. The shared driver stays installed.");
                 });
             }
@@ -133,6 +133,7 @@ impl App {
                         self.renderer
                     ),
                 );
+                self.update_settings(ui);
                 ui.collapsing("Third-party notices", |ui| {
                     ui.collapsing("Silah license (GPL-3.0)", |ui| {
                         ui.label(include_str!("../../LICENSE"));
@@ -188,7 +189,11 @@ impl App {
                 control(ui, &mut s.motherboard_headers, "Motherboard fan control");
                 sub(
                     ui,
-                    "For fans plugged directly into the X870E AORUS MASTER. Requires PawnIO and administrator access.",
+                    if s.paired() {
+                        "Leave off for the P28 radiator. Direct control of other headers requires administrator access."
+                    } else {
+                        "For fans plugged directly into the X870E AORUS MASTER. Requires PawnIO and administrator access."
+                    },
                 );
                 if s.motherboard_headers {
                     let names = s

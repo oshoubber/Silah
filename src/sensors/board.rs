@@ -1,13 +1,10 @@
-//! Direct fan control stays in the app and requires the user's explicit opt-in.
+//! Local adapter for direct, administrator-enabled control.
 use crate::{
-    ite::{MASK, Reader},
+    ite::{Drive, MASK},
     model::Output,
     pawn::with_bus,
 };
 use windows_sys::w;
-const MODE: [u8; 6] = [21, 22, 23, 127, 167, 175];
-const PWM: [u8; 6] = [99, 107, 115, 123, 163, 171];
-
 fn channel(chip: u16, i: usize) -> String {
     format!("/lpc/it{chip:x}e/0/control/{i}")
 }
@@ -36,39 +33,26 @@ pub fn add_readings(
         }
     }
 }
-impl Reader {
-    fn set(&self, reg: u8, v: u8) -> Option<()> {
-        self.port.put(self.base + 5, reg)?;
-        self.port.put(self.base + 6, v)?;
-        (self.read(reg)? == v).then_some(())
-    }
-}
-pub struct Board {
-    reader: Reader,
-    saved: [Option<(u8, u8)>; 6],
-}
+pub struct Board(Drive);
 impl Board {
     pub fn open() -> Option<Self> {
-        Some(Self {
-            reader: Reader::open()?,
-            saved: [None; 6],
-        })
+        Drive::open().map(Self)
     }
     pub fn collect(&self, outputs: &mut Vec<Output>) {
         with_bus(w!("Global\\Access_ISABUS.HTP.Method"), || {
-            self.reader.valid()?;
-            let enabled = self.reader.read(12)?;
-            let main = self.reader.read(19)?;
+            self.0.reader.valid()?;
+            let enabled = self.0.reader.read(12)?;
+            let main = self.0.reader.read(19)?;
             for (i, mask) in MASK.iter().enumerate() {
                 if enabled & mask != *mask || i < 3 && main & (1 << i) == 0 {
                     continue;
                 }
-                let rpm = self.reader.tach(i);
-                if rpm.is_some() || self.saved[i].is_some() {
+                let rpm = self.0.reader.tach(i);
+                if rpm.is_some() || self.0.saved[i].is_some() {
                     outputs.push(Output {
                         read_only: false,
-                        id: channel(self.reader.chip, i),
-                        name: format!("ITE {:04X}  ·  Fan {}", self.reader.chip, i + 1),
+                        id: channel(self.0.reader.chip, i),
+                        name: format!("ITE {:04X}  ·  Fan {}", self.0.reader.chip, i + 1),
                         rpm,
                     });
                 }
@@ -76,70 +60,10 @@ impl Board {
             Some(())
         });
     }
-    fn restore(&mut self, i: usize) -> Option<()> {
-        if let Some((mode, pwm)) = self.saved[i] {
-            self.reader.set(PWM[i], pwm)?;
-            self.reader.set(MODE[i], mode)?;
-            self.saved[i] = None;
-        }
-        Some(())
-    }
     pub fn duty(&mut self, id: &str, value: Option<f32>) -> bool {
-        let Some(i) = (0..6).find(|i| channel(self.reader.chip, *i) == id) else {
-            return false;
-        };
-        with_bus(w!("Global\\Access_ISABUS.HTP.Method"), || {
-            self.reader.valid()?;
-            let Some(duty) = value else {
-                return self.restore(i);
-            };
-            if self.saved[i].is_none() {
-                self.reader.tach(i)?;
-                if self.reader.read(12)? & MASK[i] != MASK[i]
-                    || i < 3 && self.reader.read(19)? & (1 << i) == 0
-                {
-                    return None;
-                }
-                self.saved[i] = Some((self.reader.read(MODE[i])?, self.reader.read(PWM[i])?));
-            }
-            let mode = if self.reader.chip == 0x8689 {
-                127
-            } else {
-                self.saved[i]?.0 & 127
-            };
-            let speed = if self.reader.tach(i).is_some() {
-                (2.55 * duty.clamp(20., 100.)).round() as u8
-            } else {
-                255
-            };
-            // Stage duty before switching out of automatic control. Roll back a failed pair.
-            if self
-                .reader
-                .set(PWM[i], speed)
-                .and_then(|()| self.reader.set(MODE[i], mode))
-                .is_none()
-            {
-                self.restore(i)?;
-                return None;
-            }
-            Some(())
-        })
-        .flatten()
-        .is_some()
-    }
-}
-impl Drop for Board {
-    fn drop(&mut self) {
-        for i in 0..6 {
-            if self.saved[i].is_some() {
-                let id = channel(self.reader.chip, i);
-                for _ in 0..3 {
-                    if self.duty(&id, None) {
-                        break;
-                    }
-                }
-            }
-        }
+        (0..6)
+            .find(|i| channel(self.0.reader.chip, *i) == id)
+            .is_some_and(|i| self.0.duty(i, value))
     }
 }
 #[cfg(test)]

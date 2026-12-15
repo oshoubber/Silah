@@ -17,6 +17,7 @@ mod setup;
 mod shell;
 mod studio;
 mod theme;
+mod updater;
 mod usb;
 
 use eframe::egui;
@@ -24,6 +25,13 @@ const ICON: &[u8] = include_bytes!("../assets/SilahIcon.png");
 const TITLE: &str = "Silah · HydroShift II OLED";
 fn main() -> eframe::Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    if args.get(1).is_some_and(|v| v == "--install-update") {
+        if let Err(e) = updater::handoff::helper(&args) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
     if args.get(1).is_some_and(|v| v == "--check-bundle") {
         match setup::check() {
             Ok(hash) => println!("{hash}"),
@@ -100,6 +108,7 @@ fn main() -> eframe::Result<()> {
             .flatten();
         if let Err(e) = runtime::host(demo, hw.is_none(), args.iter().any(|v| v == "--minimized")) {
             eprintln!("Silah controller error {e}");
+            std::process::exit(1);
         }
         return Ok(());
     }

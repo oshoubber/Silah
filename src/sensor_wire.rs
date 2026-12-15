@@ -47,3 +47,15 @@ impl FanSample {
         Some(Self { chip, rpm })
     }
 }
+
+// Two fixed header slots. No path, register, bus or arbitrary payload.
+pub const STATUS: *const u16 = w!("HeaderStatusV1");
+pub const REQUEST: *const u16 = w!("RadiatorV1");
+pub const USER_KEY: &str = r"Software\Silah\CoolingSession";
+pub const MIN_DUTY: u8 = 30;
+pub fn pack(now: u64, pair: [u8; 2]) -> u64 {
+    (now << 16) | u64::from(u16::from_le_bytes(pair))
+}
+pub fn unpack(word: u64, now: u64, age: u64) -> Option<[u8; 2]> {
+    (now.checked_sub(word >> 16)? <= age).then(|| (word as u16).to_le_bytes())
+}

@@ -5,6 +5,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const RAD: &str = "group:radiator";
+pub const HEADERS: [&str; 2] = ["/lpc/it8696e/0/control/1", "/lpc/it8696e/0/control/3"];
+impl State {
+    pub fn paired(&self) -> bool {
+        HEADERS.iter().all(|id| {
+            self.fan_aliases
+                .get(*id)
+                .is_some_and(|name| name.to_ascii_lowercase().contains("p28"))
+        })
+    }
+}
 pub const PUMP: &str = "usb:0416:8051:pump";
 pub const P28: &str = "usb:p28";
 pub const RING: &str = "usb:0416:8051:ring";
@@ -52,6 +63,8 @@ pub struct Profile {
 #[serde(default, rename_all = "PascalCase")]
 pub struct State {
     pub motherboard_headers: bool,
+    pub radiator: Fan,
+    pub radiator_target: u8,
     pub automatic_cooling: bool,
     pub fan_assignments: BTreeMap<String, Fan>,
     pub fan_aliases: BTreeMap<String, String>,
@@ -68,6 +81,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             motherboard_headers: false,
+            radiator: Fan::default(),
+            radiator_target: 0,
             automatic_cooling: false,
             fan_assignments: BTreeMap::new(),
             fan_aliases: BTreeMap::new(),
@@ -327,6 +342,10 @@ pub struct Snapshot {
     pub telemetry: bool,
     #[serde(default)]
     pub needs_sensor_update: bool,
+    #[serde(default)]
+    pub header_rpm: [Option<u32>; 2],
+    #[serde(default)]
+    pub header_status: Option<[u8; 2]>,
     pub cpu_source: String,
     pub blocked: bool,
 }

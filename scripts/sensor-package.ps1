@@ -81,6 +81,8 @@ Add-InstallerRow Directory @('ProgramFiles64Folder','TARGETDIR','.')
 Add-InstallerRow Directory @('SilahSensorFolder','ProgramFiles64Folder','SILAHCPU|Silah CPU Sensor')
 New-InstallerTable Component 'Component CHAR(72) NOT NULL,ComponentId CHAR(38),Directory_ CHAR(72) NOT NULL,Attributes SHORT NOT NULL,Condition CHAR(255),KeyPath CHAR(72)' Component
 Add-InstallerRow Component @('Sensor','{249C2076-3B51-4FF4-B26D-F538633DA7B2}','SilahSensorFolder',256,$null,'SilahCpuSensor.exe')
+New-InstallerTable Registry 'Registry CHAR(72) NOT NULL,Root SHORT NOT NULL,Key CHAR(255) NOT NULL LOCALIZABLE,Name CHAR(255) LOCALIZABLE,Value CHAR(0) LOCALIZABLE,Component_ CHAR(72) NOT NULL' Registry
+Add-InstallerRow Registry @('ControllerOwner',2,'SOFTWARE\Silah\Sensor','ControllerSid','[UserSID]','Sensor')
 New-InstallerTable Feature 'Feature CHAR(38) NOT NULL,Feature_Parent CHAR(38),Title CHAR(64) LOCALIZABLE,Description CHAR(255) LOCALIZABLE,Display SHORT,Level SHORT NOT NULL,Directory_ CHAR(72),Attributes SHORT NOT NULL' Feature
 Add-InstallerRow Feature @('CpuSensor',$null,'Silah CPU Sensor','Reads CPU temperature and motherboard fan speeds for Silah.',1,1,$null,0)
 New-InstallerTable FeatureComponents 'Feature_ CHAR(38) NOT NULL,Component_ CHAR(72) NOT NULL' 'Feature_,Component_'
@@ -93,7 +95,7 @@ $columns['_Streams']=@('Name','Data')
 Add-InstallerRow _Streams @('sensor.cab',(Get-Item $cab))
 
 New-InstallerTable ServiceInstall 'ServiceInstall CHAR(72) NOT NULL,Name CHAR(255) NOT NULL,DisplayName CHAR(255) LOCALIZABLE,ServiceType LONG NOT NULL,StartType LONG NOT NULL,ErrorControl LONG NOT NULL,LoadOrderGroup CHAR(255),Dependencies CHAR(255),StartName CHAR(255),Password CHAR(255),Arguments CHAR(255),Component_ CHAR(72) NOT NULL,Description CHAR(255) LOCALIZABLE' ServiceInstall
-Add-InstallerRow ServiceInstall @('Sensor','SilahCpuSensor','Silah CPU Sensor',16,2,32769,$null,$null,$null,$null,$null,'Sensor','Reads CPU temperature and supported fan speeds on demand. Cannot change fan speeds or lighting.')
+Add-InstallerRow ServiceInstall @('Sensor','SilahCpuSensor','Silah CPU Sensor',16,2,32769,$null,$null,$null,$null,$null,'Sensor','Reads CPU temperature and supported fan speeds on demand. Supports optional speed control on two X870E AORUS MASTER system fan headers.')
 New-InstallerTable ServiceControl 'ServiceControl CHAR(72) NOT NULL,Name CHAR(255) NOT NULL,Event SHORT NOT NULL,Arguments CHAR(255),Wait SHORT,Component_ CHAR(72) NOT NULL' ServiceControl
 Add-InstallerRow ServiceControl @('Sensor','SilahCpuSensor',163,$null,1,'Sensor')
 # AppSearch always queries Signature, even for a raw registry value.
@@ -117,7 +119,7 @@ New-InstallerTable Dialog 'Dialog CHAR(72) NOT NULL,HCentering SHORT NOT NULL,VC
 Add-InstallerRow Dialog @('Setup',50,50,332,191,3,'Silah CPU Sensor Setup','Cancel','Cancel','Cancel')
 New-InstallerTable Control 'Dialog_ CHAR(72) NOT NULL,Control CHAR(50) NOT NULL,Type CHAR(20) NOT NULL,X SHORT NOT NULL,Y SHORT NOT NULL,Width SHORT NOT NULL,Height SHORT NOT NULL,Attributes LONG,Property CHAR(50),Text CHAR(0) LOCALIZABLE,Control_Next CHAR(50),Help CHAR(50) LOCALIZABLE' 'Dialog_,Control'
 Add-InstallerRow Control @('Setup','Heading','Text',19,16,298,24,3,$null,'{\Title}Enable hardware readings in Silah?',$null,$null)
-Add-InstallerRow Control @('Setup','Body','Text',20,48,292,41,3,$null,'Setup adds a service that reads CPU temperature and supported motherboard fan speeds on demand. It cannot change fan speeds.',$null,$null)
+Add-InstallerRow Control @('Setup','Body','Text',20,48,292,41,3,$null,'The service reads CPU temperature and fan RPM. Your Windows account can also control two system fan headers on the X870E AORUS MASTER.',$null,$null)
 $driverInfo = 'If needed, setup also installs the signed PawnIO driver. Removing the service leaves this shared driver installed.'
 Add-InstallerRow Control @('Setup','Driver','Text',20,94,292,45,3,$null,$driverInfo,$null,$null)
 Add-InstallerRow Control @('Setup','Cancel','PushButton',161,149,69,24,3,$null,'Cancel','Install',$null)
@@ -134,7 +136,7 @@ Add-InstallerRow InstallUISequence @('Setup','NOT Installed',1200)
 Add-InstallerRow InstallUISequence @('ExecuteAction',$null,1300)
 $actions=[ordered]@{
     InstallValidate=1400;InstallInitialize=1500;ProcessComponents=1600;UnpublishFeatures=1800
-    StopServices=1900;DeleteServices=2000;RemoveFiles=3500;InstallFiles=4000
+    StopServices=1900;DeleteServices=2000;RemoveRegistryValues=2600;RemoveFiles=3500;InstallFiles=4000;WriteRegistryValues=5000
     InstallServices=5800;StartServices=5900;RegisterUser=6000;RegisterProduct=6100
     PublishFeatures=6300;PublishProduct=6400;InstallFinalize=6600
 }
