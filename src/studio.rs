@@ -950,12 +950,18 @@ impl Studio {
                     {
                         let b = row(ui, 24.);
                         let header = hit(ui, b, ("group", i), name, false);
-                        highlight(ui, &header, false, 7);
+                        let hot = hover(ui, &header);
+                        let down = motion(
+                            ui,
+                            header.id.with("press"),
+                            header.is_pointer_button_down_on(),
+                        );
+                        let color = DIM.lerp_to_gamma(BLUE, hot).lerp_to_gamma(TEXT, down);
                         if header.clicked() {
                             self.select_group(scene, name);
                         }
-                        icon(ui.painter(), b.left_center() + vec2(12., 0.), 15, DIM);
-                        label(ui, b.left_center() + vec2(32., 0.), name, 13., DIM);
+                        icon(ui.painter(), b.left_center() + vec2(12., 0.), 15, color);
+                        label(ui, b.left_center() + vec2(32., 0.), name, 13., color);
                     }
                     previous = group;
                     let mut b = row(ui, 39.);

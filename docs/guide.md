@@ -32,7 +32,7 @@ Open **Settings → About Silah** to check now or turn off daily checks. If Wind
 
 ## Cooling
 
-Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. Click **Apply** in the same panel to try the selected speed immediately. **Save** writes the profile for future launches and profile switches. **Revert** undoes an unsaved trial. The Fan control switch affects all assigned outputs. The curve is shared. Select the temperature source for each output separately. Drag curve points or right-click to enter a value or remove a point.
+Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. Click the **Apply** checkmark in the same panel to try the selected speed immediately. **Save** writes the profile for future launches and profile switches. **Revert** undoes an unsaved trial. The checkmark stays gray until the speed settings differ from the current selection. The Fan control switch affects all assigned outputs. The curve is shared. Select the temperature source for each output separately. Drag curve points or right-click to enter a value or remove a point.
 
 - **Identify** runs an eligible fan output at full speed for five seconds. This excludes the pump.
 - **Rename** edits the name in the device header. Press Enter or click **Done** to finish, or Escape to cancel.
@@ -40,9 +40,9 @@ Choose an output, then select **Device default**, **Fixed speed** or **Temperatu
 - The pump and radiator fans report separately. A P28 USB receiver reports one speed for its group. For fans wired to the motherboard, Silah also shows live RPM for named X870E AORUS MASTER headers saved in your profile. Each header reports one speed, even with several fans attached.
 - **Settings → Sensors and fans → Advanced cooling** controls the update interval, temperature threshold and speed change limit. After three consecutive missing readings, Silah requests full speed for the affected managed curve.
 
-### P28 radiator
+### P28 fans
 
-On the X870E AORUS MASTER with IT8696E, profiles with both supported system fan headers named P28 get one **P28 radiator** row. The two readings represent separate tachometer inputs. Silah cannot tell which side of the radiator they run or how many fans share a cable.
+On the X870E AORUS MASTER with IT8696E, profiles with both supported system fan headers named P28 get one **P28 fans** row. The two readings represent separate tachometer inputs. Silah cannot tell which side of the radiator they run or how many fans share a cable.
 
 Leave **Motherboard** selected to keep the existing settings. Use **Identify** on one header at a time. Select **Both** only if both headers run the intended fans. Choose **Fixed speed** or **Temperature curve**, turn on **Fan control**, and click **Apply**. Check each header’s mode and RPM. Click **Save** to restore that choice at sign-in. These two headers use Silah CPU Sensor, so leave the separate advanced motherboard switch off.
 

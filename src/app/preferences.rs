@@ -190,7 +190,7 @@ impl App {
                 sub(
                     ui,
                     if s.paired() {
-                        "Leave off for the P28 radiator. Direct control of other headers requires administrator access."
+                        "Leave off for P28 fans. Direct control of other headers requires administrator access."
                     } else {
                         "For fans plugged directly into the X870E AORUS MASTER. Requires PawnIO and administrator access."
                     },

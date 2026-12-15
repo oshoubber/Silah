@@ -32,10 +32,29 @@ impl State {
     }
     pub fn same_speed(&self, other: &State, id: &str) -> bool {
         let fan = self.output(id);
-        self.automatic_cooling == other.automatic_cooling
-            && fan == other.output(id)
-            && (id != RAD || self.radiator_target == other.radiator_target)
-            && (fan.mode != 2 || self.curve == other.curve)
+        if self.automatic_cooling != other.automatic_cooling {
+            return false;
+        }
+        if !self.automatic_cooling {
+            return true;
+        }
+        let current = other.output(id);
+        if fan.mode != current.mode {
+            return false;
+        }
+        // Editing a hidden slider or switching back to motherboard control
+        // should not leave Apply active when the command is unchanged.
+        if fan.mode == 0 {
+            return true;
+        }
+        if id == RAD && self.radiator_target != other.radiator_target {
+            return false;
+        }
+        match fan.mode {
+            1 => fan.static_duty == current.static_duty,
+            2 => fan.source == current.source && self.curve == other.curve,
+            _ => fan == current,
+        }
     }
     pub fn set_speed_from(&mut self, draft: &State, id: &str) {
         self.automatic_cooling = draft.automatic_cooling;
@@ -495,6 +514,38 @@ pub fn save(dir: &Path, cfg: &Settings) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_speed_tracks_only_the_active_controls() {
+        let mut live = State {
+            automatic_cooling: true,
+            ..Default::default()
+        };
+        let mut draft = live.clone();
+        draft.radiator_target = 1;
+        draft.radiator.static_duty = 90.;
+        assert!(draft.same_speed(&live, RAD));
+        draft.radiator.mode = 1;
+        assert!(!draft.same_speed(&live, RAD));
+        live.set_speed_from(&draft, RAD);
+        draft.radiator.static_duty = 80.;
+        assert!(!draft.same_speed(&live, RAD));
+        draft.radiator.static_duty = 90.;
+        draft.curve[0].duty += 1.;
+        assert!(draft.same_speed(&live, RAD));
+        draft.radiator_target = 2;
+        assert!(!draft.same_speed(&live, RAD));
+        assert!(draft.same_speed(&live, PUMP));
+        draft.radiator.mode = 2;
+        live.set_speed_from(&draft, RAD);
+        draft.radiator.static_duty = 70.;
+        assert!(draft.same_speed(&live, RAD));
+        draft.curve[0].duty += 1.;
+        assert!(!draft.same_speed(&live, RAD));
+        draft.automatic_cooling = false;
+        assert!(!draft.same_speed(&live, RAD));
+        live.automatic_cooling = false;
+        assert!(draft.same_speed(&live, RAD));
+    }
     #[test]
     fn recovers_and_preserves_files() {
         let dir = std::env::temp_dir().join(format!("silah-restore-{}", std::process::id()));

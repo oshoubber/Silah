@@ -177,6 +177,33 @@ pub fn enabled_button(ui: &mut Ui, name: &str, enabled: bool) -> Response {
 pub fn primary(ui: &mut Ui, name: &str) -> Response {
     action(ui, name, true, true)
 }
+pub fn apply_button(ui: &mut Ui, enabled: bool) -> Response {
+    let backing = ui.painter().add(Shape::Noop);
+    let res = ui.add_enabled(
+        enabled,
+        Button::new("")
+            .min_size(Vec2::splat(35.))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE),
+    );
+    res.widget_info(|| WidgetInfo::labeled(Role::Button, res.enabled(), "Apply"));
+    let on = action_surface(ui, &res, "Apply", true, backing);
+    let center = res.rect.center();
+    let tint = DIM.gamma_multiply(0.58).lerp_to_gamma(BLUE, on);
+    ui.painter().add(Shape::line(
+        vec![
+            center + vec2(-7., 0.),
+            center + vec2(-2., 5.),
+            center + vec2(7., -5.),
+        ],
+        Stroke::new(2., tint),
+    ));
+    res.on_hover_cursor(if enabled {
+        CursorIcon::PointingHand
+    } else {
+        CursorIcon::Default
+    })
+}
 pub fn save_button(ui: &mut Ui, enabled: bool) -> Response {
     let backing = ui.painter().add(Shape::Noop);
     let res = ui.add_enabled(
@@ -423,7 +450,7 @@ pub fn slider<T: emath::Numeric>(
     let hot = motion(
         ui,
         resp.id.with("drag"),
-        resp.enabled() && (resp.hovered() || resp.dragged() || resp.has_focus()),
+        resp.enabled() && (resp.hovered() || resp.dragged()),
     );
     let press = motion(ui, resp.id.with("press"), resp.is_pointer_button_down_on());
     let focus = motion(ui, resp.id.with("focus"), resp.has_focus());
@@ -447,6 +474,55 @@ pub fn slider<T: emath::Numeric>(
         p.rect_stroke(r, 12, (1., BLUE.gamma_multiply(focus)), StrokeKind::Inside);
     }
     resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+}
+#[test]
+fn apply_checkmark_keeps_its_space_and_ignores_disabled_clicks() {
+    for dpi in [1., 1.25, 2.] {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut bounds = Rect::NOTHING;
+        let mut clicks = 0;
+        for enabled in [false, true, false] {
+            for pressed in [None, Some(true), Some(false)] {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(112., 60.))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                if let Some(pressed) = pressed {
+                    let pos = bounds.center();
+                    input.events.push(Event::PointerMoved(pos));
+                    input.events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                let mut out = ctx.run_ui(input, |ui| {
+                    CentralPanel::no_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let res = apply_button(ui, enabled);
+                            assert_eq!(res.enabled(), enabled);
+                            assert!(ui.clip_rect().contains_rect(res.rect));
+                            if bounds != Rect::NOTHING {
+                                assert_eq!(bounds, res.rect);
+                            }
+                            bounds = res.rect;
+                            assert_eq!(res.clicked(), enabled && pressed == Some(false));
+                            clicks += usize::from(res.clicked());
+                        });
+                    });
+                });
+                out.textures_delta.clear();
+            }
+        }
+        assert_eq!(clicks, 1);
+    }
 }
 #[test]
 fn slider_thumb_moves_on_subpixel_frames_during_hover_and_release() {

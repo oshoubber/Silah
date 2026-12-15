@@ -27,7 +27,7 @@ fn visible(s: &Snapshot, lighting: bool, all: bool) -> Vec<Output> {
                 if !grouped {
                     items.push(Output {
                         id: RAD.into(),
-                        name: "P28 radiator".into(),
+                        name: "P28 fans".into(),
                         rpm: s.header_rpm[0].or(s.header_rpm[1]),
                         read_only: true,
                     });
@@ -64,14 +64,7 @@ fn title<'a>(s: &'a State, item: &'a Output) -> &'a str {
         .unwrap_or(&item.name)
 }
 // Keep Apply next to the output it controls, even when the curve scrolls.
-fn speed_heading(
-    ui: &mut Ui,
-    id: &str,
-    draft: &State,
-    live: &State,
-    saved: &State,
-    enabled: bool,
-) -> bool {
+fn speed_heading(ui: &mut Ui, id: &str, draft: &State, live: &State, enabled: bool) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
         section(
@@ -90,10 +83,14 @@ fn speed_heading(
             } else {
                 "Use this speed now. Save keeps it in your profile."
             };
-            clicked = ui
-                .add_enabled_ui(enabled, |ui| primary(ui, "Apply"))
-                .inner
-                .on_hover_text(hint)
+            let pending = !draft.same_speed(live, id);
+            clicked = apply_button(ui, enabled && pending)
+                .on_hover_text(format!("Apply  ·  {hint}"))
+                .on_disabled_hover_text(if enabled {
+                    "No speed changes to apply"
+                } else {
+                    "Take control to apply speeds"
+                })
                 .clicked();
             if draft.automatic_cooling != live.automatic_cooling {
                 ui.colored_label(
@@ -104,17 +101,6 @@ fn speed_heading(
                         "Release all outputs"
                     },
                 );
-            } else if !draft.same_speed(live, id) {
-                ui.colored_label(
-                    DIM,
-                    if draft.same_speed(saved, id) {
-                        "Saved · Not applied"
-                    } else {
-                        "Not applied"
-                    },
-                );
-            } else if !draft.same_speed(saved, id) {
-                ui.colored_label(BLUE, "Session only");
             }
         });
     });
@@ -311,7 +297,7 @@ impl App {
         header.spacing_mut().item_spacing.y = 6.;
         let s = &mut self.cfg.state;
         header.horizontal(|ui| {
-            ui.heading("P28 radiator");
+            ui.heading("P28 fans");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 control(ui, &mut s.automatic_cooling, "Fan control")
                     .on_hover_text("Allow Silah to control all assigned fan and pump speeds.");
@@ -362,14 +348,7 @@ impl App {
             );
             return;
         }
-        let apply = speed_heading(
-            &mut body,
-            RAD,
-            s,
-            &self.live,
-            &self.saved.state,
-            self.armed || self.demo,
-        );
+        let apply = speed_heading(&mut body, RAD, s, &self.live, self.armed || self.demo);
         ScrollArea::vertical()
             .id_salt("paired")
             .show(&mut body, |ui| {
@@ -486,15 +465,8 @@ impl App {
             });
         });
         let mut body = panel(ui, r.with_min_y(top.bottom() + 15.), 20., "speed");
-        let apply = !item.read_only
-            && speed_heading(
-                &mut body,
-                id,
-                s,
-                &self.live,
-                &self.saved.state,
-                self.armed || self.demo,
-            );
+        let apply =
+            !item.read_only && speed_heading(&mut body, id, s, &self.live, self.armed || self.demo);
         let scroll = ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt(("speed", id));

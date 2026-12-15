@@ -132,7 +132,9 @@ fn demo_data(cfg: &mut Settings) -> Snapshot {
             .lighting_assignments
             .insert(id.clone(), Light::default());
     }
-    if std::env::var_os("SILAH_CAPTURE").is_some() && std::env::args().any(|a| a == "--small") {
+    let compact_capture =
+        std::env::var_os("SILAH_CAPTURE").is_some() && std::env::args().any(|a| a == "--small");
+    if compact_capture {
         cfg.state.fan_assignments.insert(
             PUMP.into(),
             Fan {
@@ -172,6 +174,7 @@ fn demo_data(cfg: &mut Settings) -> Snapshot {
             cfg.state.display_composition.layers.push(Layer {
                 kind: k,
                 name: name.into(),
+                group_name: compact_capture.then(|| format!("{name} readings")),
                 text: name.into(),
                 x,
                 y,
@@ -1442,7 +1445,9 @@ mod ui_tests {
         p.app.cfg.state.fan_assignments.get_mut(PUMP).unwrap().mode = 1;
         p.app.cfg.state.curve[0].duty = 48.;
         p.app.cfg.state.screen_brightness = 13;
-        p.click(1, 1170., 175.);
+        assert!(!p.app.cfg.state.same_speed(&p.app.live, RAD));
+        p.click(1, 1204., 175.);
+        assert!(p.app.cfg.state.same_speed(&p.app.live, RAD));
         assert_eq!(p.app.live.radiator.static_duty, 90.);
         assert_eq!(p.app.live.radiator.mode, 1);
         assert_eq!(p.app.live.fan_assignments, original.state.fan_assignments);
@@ -1548,8 +1553,7 @@ mod ui_tests {
                     if name.contains("Board ")
                         || matches!(
                             name,
-                            "P28 radiator"
-                                | "Apply"
+                            "P28 fans"
                                 | "Identify"
                                 | "Fixed speed"
                                 | "Temperature curve"
@@ -1569,10 +1573,14 @@ mod ui_tests {
                 }
             }
             assert_eq!(labels.iter().filter(|s| **s == "Identify").count(), 2);
+            assert!(
+                !labels
+                    .iter()
+                    .any(|s| s.contains("Not applied") || *s == "Session only" || *s == "Apply")
+            );
             for label in [
-                "P28 radiator",
+                "P28 fans",
                 "770   /   1094 RPM",
-                "Apply",
                 "Fixed speed",
                 "Temperature curve",
                 "SYS_FAN1",

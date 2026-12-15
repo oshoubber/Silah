@@ -9,6 +9,7 @@ use windows_sys::Win32::{
 #[derive(Default)]
 struct Hits {
     regions: Vec<Rect>,
+    radius_sq: f32,
     last: Option<Pos2>,
     enabled: bool,
 }
@@ -17,9 +18,13 @@ impl Hits {
     fn moved(&mut self, pos: Pos2) -> bool {
         let same = self.enabled
             && self.last.is_some_and(|old| {
-                self.regions
-                    .iter()
-                    .all(|r| r.contains(old) == r.contains(pos))
+                self.regions.iter().all(|r| {
+                    // egui can hover the nearest control just outside its rect.
+                    // Deliver the exit from that margin too, even over empty glass.
+                    r.contains(old) == r.contains(pos)
+                        && (r.distance_sq_to_pos(old) <= self.radius_sq)
+                            == (r.distance_sq_to_pos(pos) <= self.radius_sq)
+                })
             });
         if !same {
             self.last = Some(pos);
@@ -29,6 +34,7 @@ impl Hits {
 }
 pub fn update(ctx: &egui::Context) {
     let scale = ctx.pixels_per_point();
+    let radius_sq = (ctx.global_style().interaction.interact_radius * scale).powi(2);
     let regions = ctx
         .interactive_rects_last_pass()
         .into_iter()
@@ -39,6 +45,7 @@ pub fn update(ctx: &egui::Context) {
         && !egui::Popup::is_any_open(ctx);
     HITS.with_borrow_mut(|state| {
         state.regions = regions;
+        state.radius_sq = radius_sq;
         state.enabled = enabled;
     });
 }
@@ -85,6 +92,26 @@ pub fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn slow_leave_across_slider_margin_reaches_egui() {
+        for scale in [1., 1.25, 2.] {
+            let point = |y| egui::pos2(40., y) * scale;
+            let mut hits = Hits {
+                enabled: true,
+                regions: vec![
+                    Rect::from_min_max(egui::pos2(10., 10.), egui::pos2(80., 38.)) * scale,
+                ],
+                radius_sq: (5.0f32 * scale).powi(2),
+                last: Some(point(24.)),
+            };
+            assert!(hits.moved(point(39.)));
+            assert!(!hits.moved(point(41.)));
+            assert!(hits.moved(point(44.)));
+            assert!(!hits.moved(point(75.)));
+            assert!(hits.moved(point(42.)));
+            assert!(hits.moved(point(36.)));
+        }
+    }
+    #[test]
     fn rest_and_crossings() {
         let p = |x| egui::pos2(x, 10.);
         let mut h = Hits {
@@ -93,6 +120,7 @@ mod tests {
                 Rect::from_min_max(egui::pos2(30., 0.), egui::pos2(90., 20.)),
             ],
             enabled: true,
+            radius_sq: 25.,
             last: None,
         };
         assert!(h.moved(p(3.)));
