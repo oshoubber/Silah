@@ -232,12 +232,12 @@ pub(crate) fn widget_image(
                 0.,
                 if w.labels { -26. } else { -19. },
                 0.,
-                if w.icons { -8. } else { -18. },
+                if w.icons { -7. } else { -17. },
                 0.,
                 match (w.icons, w.labels) {
                     (true, true) => 17.,
                     (false, false) => 0.,
-                    _ => 8.,
+                    _ => 12.,
                 },
                 31.,
                 66.,
@@ -274,26 +274,29 @@ pub(crate) fn widget_image(
             ),
         };
         if w.icons {
-            write!(svg,r#"<path transform="translate({ix} {iy}) scale(.86)" d="{}" stroke="{c}" stroke-width="1.2"/>"#,ICONS[idx]).unwrap();
+            let icon_scale = if w.style == RELIC && !w.labels {
+                1.6
+            } else {
+                0.86
+            };
+            write!(svg,r#"<path transform="translate({ix} {iy}) scale({icon_scale})" d="{}" stroke="{c}" stroke-width="1.2"/>"#,ICONS[idx]).unwrap();
         }
         if w.labels {
-            let name = SENSORS[idx].to_uppercase();
-            let label = if w.style == RELIC {
-                name.chars()
-                    .map(|ch| ch.to_string())
-                    .collect::<Vec<_>>()
-                    .join("\u{2009}")
-            } else {
-                name
+            // Relic's side diamonds reach 33 units from center. Leave three
+            // units of clearance even when LIQUID fills the entire line.
+            let (size, max_width) = match w.style {
+                RELIC => (if w.icons { 19. } else { 22. }, 60.),
+                ORBIT => (9.5, 42.),
+                _ => (11., 55.),
             };
             runs.push(Run {
-                text: label,
+                text: SENSORS[idx].to_uppercase(),
                 family: "Segoe UI Bold",
                 color: [r, g, b],
                 x: x + lx,
                 y: y + ly,
-                size: if w.style == ORBIT { 9.5 } else { 11. },
-                max_width: if w.style == ORBIT { 42. } else { 55. },
+                size,
+                max_width,
                 left,
             });
         }
@@ -342,6 +345,46 @@ pub(crate) fn widget_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relic_labels_stay_readable_inside_the_side_diamonds() {
+        let mut w = Widget::new(RELIC, 3);
+        w.gap = 0;
+        // Isolate the label ink from the gold frame and the ivory value.
+        for slot in &mut w.slots {
+            slot.accent = "#00FF00".into();
+        }
+        for scale in [0.75, 1., 2., 2.67, 3.] {
+            for icons in [true, false] {
+                w.icons = icons;
+                let img = widget_image(&w, "Georgia", &Snapshot::default(), scale).unwrap();
+                for i in 0..3 {
+                    let (cx, cy) = w.center(i);
+                    let top = ((cy - if icons { 17. } else { 29. }) * scale).round() as u32;
+                    let bottom = ((cy + 4.) * scale).round() as u32;
+                    let mut first = bottom;
+                    let mut last = top;
+                    for y in top..bottom {
+                        for x in 0..img.width() {
+                            let [r, g, _, a] = img[(x, y)].0;
+                            if g > r && a > 100 {
+                                first = first.min(y);
+                                last = last.max(y);
+                                assert!(
+                                    (x as f32 + 0.5 - cx * scale).abs() < 32. * scale,
+                                    "sensor {i} reaches the ornament at {scale}×"
+                                );
+                            }
+                        }
+                    }
+                    assert!(
+                        last as f32 - first as f32 + 1. >= 10. * scale,
+                        "sensor {i} too small at {scale}×"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn widgets_use_the_live_overlay_and_fit_the_oled_payload() {
