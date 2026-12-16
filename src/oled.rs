@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::Security::Cryptography::*;
+pub mod firmware;
 
 // Match the original ProtocolPackets timestamp: UTC milliseconds relative
 // to yesterday's local calendar date, fixed for the lifetime of the session.
@@ -76,6 +77,9 @@ fn packet_at(
         plain[13] = 1;
         plain[14..18].copy_from_slice(&tick.to_be_bytes())
     }
+    frame(plain, payload)
+}
+fn frame(plain: [u8; 500], payload: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = vec![0; 512 + payload.len()];
     let mut iv = *b"slv3tuzx";
     // Windows CNG owns the key storage. Output includes four bytes of padding.
@@ -374,15 +378,31 @@ impl Video {
         })
     }
     fn step(&mut self, dev: &Usb) -> io::Result<()> {
-        let response = if self.waiting_since.is_some() {
-            send(dev, 0x7a, 0, &[])?
+        self.step_with(|cmd, data, end, tick| {
+            if cmd == 0x7a {
+                return send(dev, cmd, 0, &[]);
+            }
+            dev.exchange_oled(&packet(cmd, 0, data, end, tick)?, cmd, 5000)
+        })
+    }
+    fn step_with(
+        &mut self,
+        mut exchange: impl FnMut(u8, &[u8], bool, u32) -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
+        // A block acknowledgement isn't a queue measurement. Poll separately
+        // after every block, including the first and last blocks of a loop.
+        let delay = if self.waiting_since.is_some() {
+            let response = exchange(0x7a, &[], false, 0)?;
+            self.queue_depth = *response
+                .get(8)
+                .ok_or_else(|| io::Error::other("Short OLED queue reply"))?;
+            video_delay(&mut self.waiting_since, self.queue_depth, Instant::now())?
         } else {
             let Some((n, end)) = self.playback.read_block(&mut self.buf)? else {
                 self.deadline = Instant::now() + Duration::from_millis(25);
                 return Ok(());
             };
-            let bytes = packet(0x79, 0, &self.buf[..n], end, self.tick)?;
-            let reply = dev.exchange_oled(&bytes, 0x79, 5000).map_err(|e| {
+            exchange(0x79, &self.buf[..n], end, self.tick).map_err(|e| {
                 io::Error::new(
                     e.kind(),
                     format!("OLED video stopped (0x79, {n} bytes, end={end}). {e}"),
@@ -391,20 +411,18 @@ impl Video {
             if end {
                 self.completed_loops += 1;
             }
-            reply
+            self.waiting_since = Some(Instant::now());
+            Duration::from_millis(50)
         };
-        let now = Instant::now();
-        self.queue_depth = response.get(8).copied().unwrap_or(0);
-        let delay = video_delay(&mut self.waiting_since, self.queue_depth, now)?;
-        self.deadline = now + delay;
+        self.deadline = Instant::now() + delay;
         Ok(())
     }
 }
 
 fn video_delay(since: &mut Option<Instant>, depth: u8, now: Instant) -> io::Result<Duration> {
-    if depth <= 3 {
+    if depth <= 2 {
         *since = None;
-        return Ok(Duration::from_millis(30));
+        return Ok(Duration::ZERO);
     }
     if now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(10) {
         return Err(io::Error::new(
@@ -485,6 +503,7 @@ fn display_log(message: &str) {
 pub enum Action {
     Scene(Scene, u8),
     Brightness(u8),
+    Firmware(firmware::Command),
     Quit,
 }
 pub struct Screen {
@@ -502,11 +521,17 @@ impl Drop for Screen {
     }
 }
 impl Screen {
-    pub fn new(snapshot: Arc<Mutex<Snapshot>>, note: Notice) -> Self {
+    pub fn new(
+        snapshot: Arc<Mutex<Snapshot>>,
+        note: Notice,
+        fw: firmware::Shared,
+        wake_ui: mpsc::SyncSender<()>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let join = Some(thread::spawn(move || {
+            let mut maintenance = firmware::Session::default();
             let mut dev: Option<Usb> = None;
             let mut queued = None;
             let mut movie: Option<Video> = None;
@@ -523,7 +548,9 @@ impl Screen {
                 let mut wake = movie.as_ref().map_or(Duration::from_secs(30), |m| {
                     m.deadline.saturating_duration_since(now)
                 });
-                if let Some(due) = recovery.due {
+                if maintenance.paused {
+                    wake = Duration::from_secs(30);
+                } else if let Some(due) = recovery.due {
                     wake = wake.min(due.saturating_duration_since(now));
                 } else if active.layers.iter().any(Layer::live) {
                     wake = wake.min(next.saturating_duration_since(now))
@@ -536,6 +563,30 @@ impl Screen {
                     Ok(a) => Some(a),
                     Err(_) => None,
                 };
+                if let Some(Action::Firmware(cmd)) = action {
+                    if maintenance.handle(cmd, &fw, &wake_ui, &mut dev) {
+                        if let Some(old) = movie.take() {
+                            finishing.keep(&active, old.playback)
+                        }
+                        pending = false;
+                        (refresh_tx, refresh_rx) = mpsc::channel();
+                        recovery = Recovery::default();
+                        if !maintenance.paused && !stop.load(Ordering::Acquire) {
+                            queued = Some(if active_brightness > 0 {
+                                Action::Scene((*active).clone(), active_brightness)
+                            } else {
+                                Action::Brightness(0)
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if maintenance.paused {
+                    if action.is_some() {
+                        note("@display-error:Check OLED firmware in Settings before resuming playback.".into())
+                    }
+                    continue;
+                }
                 let action = recovery.resolve(action, Instant::now(), &active, active_brightness);
                 let result = (|| -> io::Result<()> {
                     match action {
@@ -556,6 +607,10 @@ impl Screen {
                                     }
                                     match rx.try_recv() {
                                         Ok(Action::Brightness(b @ 1..)) => brightness = b,
+                                        Ok(Action::Firmware(_)) => {
+                                            *fw.lock().unwrap()=firmware::View::Failed("Wait for video preparation to finish, then check the ZIP again.".into());
+                                            let _ = wake_ui.try_send(());
+                                        }
                                         Ok(newer) => {
                                             queued = Some(newer);
                                             return Err(io::Error::other("Superseded"));
@@ -629,6 +684,10 @@ impl Screen {
                                             !stop.load(Ordering::Acquire)
                                         }
                                         Ok(action) => {
+                                            if matches!(action, Action::Firmware(_)) {
+                                                recovery.due =
+                                                    Some(Instant::now() + Duration::from_secs(5));
+                                            }
                                             queued = Some(action);
                                             false
                                         }
@@ -650,7 +709,11 @@ impl Screen {
                                 movie = Some(video);
                             }
                             if let Some(bytes) = pixels {
-                                send(usb, if png { 0x66 } else { 0x65 }, 0, &bytes)?;
+                                if png {
+                                    pending = refresh_tx.send(Ok(bytes)).is_ok();
+                                } else {
+                                    send(usb, 0x65, 0, &bytes)?;
+                                }
                             }
                             previous = labels(&active, &v);
                             recovery.connected_at = Some(Instant::now());
@@ -827,17 +890,60 @@ mod tests {
     }
 
     #[test]
+    fn video_requires_a_separate_queue_check_between_blocks_even_at_wrap() {
+        let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let mut video = Video {
+            playback: Playback {
+                file,
+                len: 8,
+                building: None,
+            },
+            buf: vec![0; 4],
+            tick: 1,
+            completed_loops: 0,
+            queue_depth: 0,
+            waiting_since: None,
+            deadline: Instant::now(),
+        };
+        let mut sent = vec![];
+        for depth in [0, 3, 2, 0, 1, 0] {
+            let start = Instant::now();
+            video
+                .step_with(|cmd, data, end, _| {
+                    sent.push((cmd, data.len(), end));
+                    Ok(vec![cmd, 0, 0, 0, 0, 0, 0, 0, depth])
+                })
+                .unwrap();
+            if video.waiting_since.is_some() {
+                assert!(video.deadline >= start + Duration::from_millis(50))
+            }
+        }
+        assert_eq!(
+            sent,
+            vec![
+                (0x79, 4, false),
+                (0x7a, 0, false),
+                (0x7a, 0, false),
+                (0x79, 4, true),
+                (0x7a, 0, false),
+                (0x79, 4, false)
+            ]
+        );
+        assert_eq!(video.completed_loops, 1);
+    }
+
+    #[test]
     fn a_full_video_queue_must_drain_before_the_deadline() {
         let mut waiting = None;
         let now = Instant::now();
         let sec = Duration::from_secs(1);
         assert_eq!(
-            video_delay(&mut waiting, 4, now).unwrap(),
+            video_delay(&mut waiting, 3, now).unwrap(),
             Duration::from_millis(50)
         );
         assert_eq!(
             video_delay(&mut waiting, 2, now + 9 * sec).unwrap(),
-            Duration::from_millis(30)
+            Duration::ZERO
         );
         assert!(waiting.is_none());
         video_delay(&mut waiting, 5, now + 10 * sec).unwrap();

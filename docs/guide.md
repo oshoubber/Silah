@@ -104,7 +104,13 @@ H.264 MP4 with even dimensions is the recommended format. Silah uses Windows Med
 
 Silah prepares a 60 fps loop and can start playback while encoding continues. Layouts with live overlays support clips up to 60 seconds. Other layouts use up to 30 seconds. Temperature and clock readings update independently of the video.
 
-If the OLED stays on its built-in clock, Silah retries the connection up to twice using the prepared media. Hover over a shortened status message to see the failed step and USB error.
+Silah checks the screen’s queue after each video block. If the connection drops, it retries with increasing delays and restarts the saved scene when the display responds. Check `%LOCALAPPDATA%\Silah\oled.log` for the failed step and USB error.
+
+### OLED firmware (experimental)
+
+In **Settings → OLED firmware**, choose **Check firmware ZIP**. Silah verifies the original [Lian Li HydroShift II OLED Curved screen ZIP](https://lian-li.com/l-connect3/l3_update_manually/) and reads the connected screen’s version. Checking alone never starts an installation. This build supports only `2026042202` → `2026091101`. It requires a single responsive screen and will stop if an existing system application needs removal.
+
+**Install firmware** pauses playback and starts an experimental update of the OLED only. Physical installation has yet to be verified. Keep power and USB connected throughout. If the result is uncertain, keep power connected and use **Check firmware ZIP** again to read the version. Avoid repeating the installation. If Windows cannot identify the OLED, see [Lian Li’s troubleshooting guide](https://lian-li.com/faq/hydroshift-ii-oled-curved/).
 
 ## Profiles
 

@@ -34,6 +34,9 @@ fn arrow(ui: &Ui, at: Pos2, color: Color32) {
 }
 impl App {
     pub(super) fn update_blocker(&self) -> Option<String> {
+        if self.firmware.busy() {
+            return Some("Wait for the OLED firmware operation to finish.".into());
+        }
         if self.setup_pending {
             return Some("Let sensor setup finish before updating.".into());
         }

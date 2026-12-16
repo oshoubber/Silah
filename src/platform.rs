@@ -166,10 +166,16 @@ pub fn wait_in_tray(demo: bool) -> TrayExit {
     }
 }
 pub fn browse() -> Option<PathBuf> {
-    let mut path = vec![0u16; 32768];
-    let types = wide(
+    browse_filtered(
         "OLED media\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.svg;*.gif;*.mp4;*.mov;*.mkv;*.m4v;*.avi;*.webm\0All files\0*.*\0",
-    );
+    )
+}
+pub fn browse_firmware() -> Option<PathBuf> {
+    browse_filtered("HydroShift II OLED Curved firmware\0*.zip\0")
+}
+fn browse_filtered(filter: &str) -> Option<PathBuf> {
+    let mut path = vec![0u16; 32768];
+    let types = wide(filter);
     let mut data = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: crate::shell::window(),

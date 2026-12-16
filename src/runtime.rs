@@ -3,7 +3,7 @@
 use crate::{
     controller::{Cmd, Controller, Notice},
     model::*,
-    oled::{Action, Screen},
+    oled::{Action, Screen, firmware},
     platform,
 };
 use eframe::egui::Context;
@@ -45,6 +45,7 @@ pub enum Request {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Update {
+    pub firmware: firmware::View,
     pub view: crate::updater::View,
     pub data: Snapshot,
     notice: Option<String>,
@@ -107,6 +108,7 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
     let slot = Latest::default();
     // A fan or service notice must not overwrite completion of an OLED send.
     let display_slot = Latest::default();
+    let firmware = firmware::Shared::default();
     let (wake, rx) = sync_channel(1);
     let mut screen = None;
     let controller = (!demo).then(|| {
@@ -124,7 +126,12 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
     if let Some(ctrl) = &controller
         && !blocked
     {
-        screen = Some(Screen::new(ctrl.snap.clone(), notice(&display_slot, &wake)));
+        screen = Some(Screen::new(
+            ctrl.snap.clone(),
+            notice(&display_slot, &wake),
+            firmware.clone(),
+            wake.clone(),
+        ));
         if armed {
             if cfg.disable_l_connect_on_startup
                 && !std::env::args()
@@ -191,6 +198,7 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
                 .map(|ctrl| ctrl.snap.clone())
                 .unwrap_or_default();
             let views = updater.view.clone();
+            let firmware = firmware.clone();
             let slot = slot.clone();
             let display_slot = display_slot.clone();
             let rx = receiver.clone();
@@ -208,6 +216,7 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
                     if send(
                         &mut input,
                         &Update {
+                            firmware: firmware.lock().unwrap().clone(),
                             data,
                             notice,
                             display_notice,
@@ -264,7 +273,23 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
                     }
                 }
                 Request::Display(a) if armed && !matches!(a, Action::Quit) => {
+                    if let Action::Firmware(ref cmd) = a {
+                        let mut state = firmware.lock().unwrap();
+                        if state.busy()
+                            || matches!(cmd, firmware::Command::Install)
+                                && !matches!(*state, firmware::View::Ready(_))
+                        {
+                            continue;
+                        }
+                        *state = firmware::View::Busy("Waiting for the display…".into());
+                        let _ = wake.try_send(());
+                    }
+                    let maintenance = matches!(a, Action::Firmware(_));
                     if !screen.as_ref().is_some_and(|o| o.tx.send(a).is_ok()) {
+                        if maintenance {
+                            *firmware.lock().unwrap() =
+                                firmware::View::Failed("Display worker unavailable.".into());
+                        }
                         notice(&display_slot, &wake)(
                             "@display-error:Display worker unavailable".into(),
                         );
@@ -289,7 +314,10 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
             ));
         }
         if install {
-            if !status.success() || controller.as_ref().is_some_and(|ctrl| !ctrl.can_restart()) {
+            if !status.success()
+                || firmware.lock().unwrap().busy()
+                || controller.as_ref().is_some_and(|ctrl| !ctrl.can_restart())
+            {
                 updater.fail("Silah kept running because the editor or cooling controller wasn’t ready. Check the readings and retry.".into());
             } else if let Err(e) = updater.install() {
                 updater.fail(format!("Couldn’t restart Silah. {e}"));

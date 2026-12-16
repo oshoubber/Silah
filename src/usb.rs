@@ -156,6 +156,14 @@ impl Usb {
             .map_err(|e| io::Error::new(e.kind(), format!("USB write failed ({e})")))?;
         matching_reply(expected, ms, Device::Oled, |remaining| self.read(remaining))
     }
+    // Directory replies are text fragments, not command acknowledgements.
+    pub fn oled_listing_fragment(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        self.write(bytes, 2000)?;
+        self.read(300)
+    }
+    pub fn oled_restart(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write(bytes, 2000)
+    }
 }
 
 enum Device {

@@ -38,6 +38,7 @@ enum Commit {
 pub struct App {
     updates: Option<Receiver<runtime::Update>>,
     updater: updates::Editor,
+    firmware: crate::oled::firmware::View,
     tray: Option<Tray>,
     panel: bool,
     focus_on_show: bool,
@@ -291,6 +292,7 @@ impl App {
             last: Instant::now() - Duration::from_secs(20),
             startup: None,
             setup_pending: false,
+            firmware: Default::default(),
             setup_message: String::new(),
             capture,
             step: 0,
@@ -909,6 +911,7 @@ impl eframe::App for App {
         if let Some(rx) = &self.updates {
             while let Ok(update) = rx.try_recv() {
                 self.updater.receive(update.view);
+                self.firmware = update.firmware;
                 if self.demo {
                     continue;
                 }
@@ -1313,6 +1316,50 @@ mod ui_tests {
             p.app.cfg.profiles.push(quiet);
             p.app.saved = p.app.cfg.clone();
             p
+        }
+    }
+    #[test]
+    fn firmware_settings_fit_compact_width_and_block_app_updates_while_busy() {
+        use crate::oled::firmware::View;
+        let mut p = Preview::new();
+        for phase in [
+            View::Idle,
+            View::Ready(2026042202),
+            View::Busy("Checking the new firmware version…".into()),
+            View::Failed(
+                "Windows can’t see the OLED. Check its USB connection before updating.".into(),
+            ),
+            View::Done("OLED firmware 2026091101 installed and verified.".into()),
+        ] {
+            p.app.firmware = phase;
+            if p.app.firmware.busy() {
+                assert!(p.app.update_blocker().unwrap().contains("OLED"));
+            }
+            for scale in [1., 1.25, 1.5] {
+                let mut raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(370., 300.))),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut out = p.ctx.run_ui(raw, |ui| {
+                    CentralPanel::no_frame().show(ui, |ui| {
+                        let available = ui.available_rect_before_wrap();
+                        ui.add_enabled_ui(false, |ui| p.app.oled_firmware(ui));
+                        assert!(ui.min_rect().right() <= available.right() + 1.);
+                        assert!(
+                            ui.min_rect().bottom() <= available.bottom() + 1.,
+                            "{scale} {:?} {:?} {:?}",
+                            p.app.firmware,
+                            ui.min_rect(),
+                            available
+                        );
+                    });
+                });
+                out.textures_delta.clear();
+            }
         }
     }
     #[test]

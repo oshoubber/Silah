@@ -1,5 +1,61 @@
 use super::*;
 impl App {
+    pub(super) fn oled_firmware(&mut self, ui: &mut Ui) {
+        use crate::oled::firmware::{Command, TARGET, View};
+        ui.heading("OLED firmware");
+        sub(ui, format!("HydroShift II OLED Curved   ·   ZIP {TARGET}"));
+        let mut command = None;
+        match &self.firmware {
+            View::Busy(text) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    sub(ui, text);
+                });
+                ui.colored_label(GOLD, "Keep power and USB connected.");
+            }
+            View::Ready(current) => {
+                ui.colored_label(MINT, format!("Verified ZIP   ·   {current}  →  {TARGET}"));
+                sub(
+                    ui,
+                    "Experimental update. The OLED will restart. Losing power or USB during installation could disable the screen.",
+                );
+                ui.add_space(6.);
+                ui.horizontal_wrapped(|ui| {
+                    if primary(ui, "Install firmware").clicked() {
+                        command = Some(Command::Install)
+                    }
+                    if button(ui, "Cancel").clicked() {
+                        command = Some(Command::Cancel)
+                    }
+                });
+            }
+            other => {
+                match other {
+                    View::Failed(s) => {
+                        ui.colored_label(GOLD, s);
+                    }
+                    View::Done(s) => {
+                        ui.colored_label(MINT, s);
+                    }
+                    _ => {}
+                }
+                if ui
+                    .add_enabled_ui(self.armed && !self.demo && !self.status.sending(), |ui| {
+                        button(ui, "Check firmware ZIP")
+                    })
+                    .inner
+                    .clicked()
+                    && let Some(path) = platform::browse_firmware()
+                {
+                    command = Some(Command::Inspect(path));
+                }
+            }
+        }
+        if let Some(cmd) = command {
+            runtime::request(Request::Display(Action::Firmware(cmd)));
+            self.firmware = View::Busy("Waiting for the display…".into());
+        }
+    }
     fn sensor_setup(&mut self, ui: &mut Ui, upgrade: bool) {
         if self.setup_pending {
             ui.horizontal(|ui| {
@@ -170,7 +226,11 @@ impl App {
                         );
                 });
                 ui.add_space(10.);
-                if button(ui, "Exit Silah").clicked() {
+                if ui
+                    .add_enabled_ui(!self.firmware.busy(), |ui| button(ui, "Exit Silah"))
+                    .inner
+                    .clicked()
+                {
                     platform::EXIT.store(true, Ordering::Release);
                     ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -232,6 +292,9 @@ impl App {
                     "%",
                 );
             });
+            ui.separator();
+            ui.add_space(3.);
+            self.oled_firmware(ui);
         });
     }
 }
