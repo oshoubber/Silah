@@ -7,6 +7,7 @@ mod playback;
 use manipulation::Resize;
 mod stack;
 mod typeface;
+mod widgets;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
@@ -54,6 +55,7 @@ pub struct Studio {
     importing: Option<Import>,
     typeface: typeface::Picker,
     labels: BTreeMap<usize, typeface::Preview>,
+    widgets: widgets::Editor,
 }
 fn key(l: &Layer) -> String {
     let path = l.path().unwrap_or_default();
@@ -103,6 +105,15 @@ fn center_media(l: &mut Layer) {
     l.media_free_pan = false;
 }
 fn zoom_at(l: &mut Layer, src: Option<Vec2>, anchor: Vec2, steps: f64) -> bool {
+    if let Some(w) = &mut l.widget {
+        let old = (l.width, l.height);
+        w.scale *= 1.08_f64.powf(steps) as f32;
+        l.fit_widget();
+        l.x += (old.0 - l.width) * 0.5;
+        l.y += (old.1 - l.height) * 0.5;
+        l.keep_widget_visible();
+        return old != (l.width, l.height);
+    }
     if l.live() {
         return false; // Live labels are sized by their font in the Inspector.
     }
@@ -190,7 +201,7 @@ fn region(l: &Layer) -> [f32; 4] {
     }
 }
 fn layer_icon(kind: u8) -> usize {
-    [16, 5, 7, 6, 9, 17, 23, 19, 18]
+    [16, 5, 7, 6, 9, 17, 23, 19, 18, 0]
         .get(kind as usize)
         .copied()
         .unwrap_or(19)
@@ -241,21 +252,21 @@ fn layer_menu(ui: &mut Ui) -> Option<u8> {
     Popup::open_id(ui.ctx(), id);
     let mut picked = None;
     let pos = anchor.rect.right_bottom() + vec2(-width, 6.);
-    let height = ((ui.ctx().content_rect().bottom() - pos.y - 108.) / 9.).clamp(26., 34.);
+    let height = ((ui.ctx().content_rect().bottom() - pos.y - 108.) / 10.).clamp(22., 34.);
     let menu = Area::new(id)
         .order(Order::Foreground)
         .fixed_pos(pos)
-        .default_size(vec2(width, height * 9. + 90.))
+        .default_size(vec2(width, height * 10. + 90.))
         .fade_in(false)
         .accessibility_parent(anchor.id)
         .show(ui.ctx(), |ui| {
             menu_frame().show(ui, |ui| {
                 ui.set_width(width - 18.);
                 ui.spacing_mut().item_spacing.y = 2.;
-                let mut responses = Vec::with_capacity(9);
+                let mut responses = Vec::with_capacity(10);
                 for (title, kinds) in [
                     ("Content", &[7u8, 0, 4, 5, 6][..]),
-                    ("Live readings", &[1u8, 2, 3, 8][..]),
+                    ("Live readings", &[WIDGET, 1, 2, 3, 8][..]),
                 ] {
                     let r = row(ui, 24.);
                     let caption = ui.painter().text(
@@ -339,6 +350,7 @@ impl Studio {
         self.stop_playback();
         self.textures.clear();
         self.labels.clear();
+        self.widgets = Default::default();
         self.pending = None;
     }
     fn select_group(&mut self, scene: &Scene, name: &str) {
@@ -525,6 +537,7 @@ impl Studio {
         // a new reading. Never write these measurements into the saved scene.
         self.labels
             .retain(|&i, _| scene.layers.get(i).is_some_and(Layer::uses_font));
+        self.widgets.prune(scene);
         let prepare = |studio: &mut Self, i: usize, l: &Layer| {
             let family = studio.typeface.family(ui.ctx(), i, &l.font_family);
             studio
@@ -617,7 +630,7 @@ impl Studio {
                 && let Some(&i) = self.selection.first()
                 && let Some(l) = scene.layers.get(i)
                 && l.kind != 7
-                && !l.live()
+                && (!l.live() || l.kind == WIDGET)
                 && bounds(self, i, l).max.distance(pos) < 10.
             {
                 let delta = resp.total_drag_delta().unwrap_or_default();
@@ -715,6 +728,12 @@ impl Studio {
             let [red, g, blue, a] = crate::model::rgba(&l.color);
             let c = Color32::from_rgba_unmultiplied(red, g, blue, a);
             match l.kind {
+                WIDGET => {
+                    if let Some(w) = l.widget.as_deref() {
+                        let font = self.typeface.family(ui.ctx(), i, &l.font_family);
+                        self.widgets.paint(&p, i, b, w, font, s);
+                    }
+                }
                 4 => {
                     p.rect_filled(b, 28. * z, c);
                 }
@@ -752,7 +771,7 @@ impl Studio {
             }
             if self.selection.contains(&i) {
                 p.rect_stroke(b, 1, (1.4, BLUE), StrokeKind::Inside);
-                if l.kind != 7 && !l.live() {
+                if l.kind != 7 && (!l.live() || l.kind == WIDGET) {
                     p.rect_filled(Rect::from_center_size(b.max, Vec2::splat(8.)), 1, BLUE);
                 }
             }
@@ -809,6 +828,7 @@ impl Studio {
         let grouped = self.group_inspector(ui, scene);
         if self.selection.len() > 1 {
             if grouped {
+                self.save_widget_button(ui, scene);
                 return;
             }
             sub(ui, format!("{} layers selected", self.selection.len()));
@@ -828,6 +848,10 @@ impl Studio {
             sub(ui, "Layer name");
             ui.text_edit_singleline(&mut scene.layers[i].name);
             let kind = scene.layers[i].kind;
+            if kind == WIDGET {
+                self.widget_inspector(ui, scene, i);
+                return;
+            }
             if matches!(kind, 1..=3) {
                 section(ui, "Temperature sensor");
                 let mut sensor = kind - 1;
@@ -943,12 +967,13 @@ impl Studio {
     pub fn ui(
         &mut self,
         ui: &mut Ui,
-        state: &mut State,
+        cfg: &mut Settings,
         s: &Snapshot,
         armed: bool,
         sending: bool,
         status: &mut String,
     ) -> (bool, (u8, u8), Rect) {
+        let state = &mut cfg.state;
         let mut send = false;
         let mut jog = (0, 0);
         let r = row(ui, ui.available_height().max(460.));
@@ -1076,7 +1101,9 @@ impl Studio {
             split_background,
         );
         if let Some(kind) = layer_menu(&mut layers) {
-            if matches!(kind, 6 | 7) {
+            if kind == WIDGET {
+                self.widgets.open_gallery();
+            } else if matches!(kind, 6 | 7) {
                 if let Some(path) = platform::browse() {
                     self.imports.push_back(path);
                 }
@@ -1194,6 +1221,7 @@ impl Studio {
                     let hint = match selected {
                         Some(1..=3 | 8) => "Drag to move",
                         Some(0) => "Drag corner to scale text",
+                        Some(WIDGET) => "Scroll to scale",
                         Some(4) => "Shift + drag for square",
                         Some(5) => "Shift + drag for circle",
                         Some(7) if !compact => "Scroll to zoom   ·   Drag to pan",
@@ -1213,6 +1241,7 @@ impl Studio {
                 self.inspector(ui, scene);
             });
         crate::glass::scroll_edges(&inspector, inspector_panel, &props);
+        self.widget_dialog(ui.ctx(), scene, &mut cfg.widgets, s);
         let dragging = ui.input(|i| i.pointer.any_down());
         let edited = before != *scene;
         self.layout_edited = edited || undo || redo;
@@ -1790,7 +1819,7 @@ mod tests {
         let ctx = Context::default();
         theme(&ctx);
         let mut studio = Studio::default();
-        let mut state = State::default();
+        let mut state = Settings::default();
         for region in [1, 2] {
             let l = Layer {
                 kind: 7,
@@ -1804,7 +1833,7 @@ mod tests {
                 TextureOptions::LINEAR,
             );
             studio.textures.insert(key(&l), Some(tex));
-            state.display_composition.layers.push(l);
+            state.state.display_composition.layers.push(l);
         }
         let mut render = |x, dy| {
             let input = RawInput {
@@ -1834,7 +1863,7 @@ mod tests {
                 });
             });
             out.textures_delta.clear();
-            let layers = &state.display_composition.layers;
+            let layers = &state.state.display_composition.layers;
             (
                 layers[0].media_zoom,
                 layers[1].media_zoom,

@@ -786,6 +786,8 @@ impl App {
         if self.step == 5 {
             let name = if self.confirm {
                 "TakeControl"
+            } else if self.tab == 3 && self.studio.widget_modal_open() {
+                "Widgets"
             } else {
                 TABS[self.tab]
             };
@@ -823,6 +825,12 @@ impl App {
             self.step = 0;
             if self.tab == 2 {
                 self.studio.select_first();
+                if std::env::var_os("SILAH_CAPTURE_WIDGETS").is_some() {
+                    self.studio.capture_widgets(
+                        &mut self.cfg.state.display_composition,
+                        std::env::args().any(|arg| arg == "--small"),
+                    );
+                }
             }
         }
         if self.step > 150 && self.step < 999 {
@@ -931,12 +939,14 @@ impl eframe::App for App {
             && !self.confirm
             && !self.updater.open()
             && !self.presets.open
+            && !self.studio.widget_modal_open()
             && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S))
         {
             self.save_changes(ctx);
         }
         if !self.confirm
             && !self.updater.open()
+            && !self.studio.widget_modal_open()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
         {
             self.command(Cmd::Refresh);
@@ -952,7 +962,10 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         shell::pointer::update(&ctx);
         shell::set_caption_state(
-            self.confirm || self.updater.open() || self.presets.open,
+            self.confirm
+                || self.updater.open()
+                || self.presets.open
+                || self.studio.widget_modal_open(),
             ctx.zoom_factor(),
         );
         CentralPanel::no_frame().show(ui, |ui| {
@@ -985,12 +998,15 @@ impl eframe::App for App {
                     let mut error = String::new();
                     let (send, hold, preset_rect) = self.studio.ui(
                         ui,
-                        &mut self.cfg.state,
+                        &mut self.cfg,
                         &self.data,
                         self.armed || self.demo,
                         self.status.sending(),
                         &mut error,
                     );
+                    if self.cfg.widgets != self.saved.widgets {
+                        self.store_widgets();
+                    }
                     if self.studio.layout_edited {
                         self.queue_layout();
                     }
@@ -1144,7 +1160,7 @@ mod ui_tests {
                     let mut page = split(ui, body, p.app.tab);
                     p.app.studio.ui(
                         &mut page,
-                        &mut p.app.cfg.state,
+                        &mut p.app.cfg,
                         &p.app.data,
                         true,
                         false,
@@ -1241,14 +1257,8 @@ mod ui_tests {
                     if app.confirm {
                         app.confirm_control(ui.ctx());
                     } else if tab == 3 {
-                        app.studio.ui(
-                            ui,
-                            &mut app.cfg.state,
-                            &app.data,
-                            true,
-                            false,
-                            &mut String::new(),
-                        );
+                        app.studio
+                            .ui(ui, &mut app.cfg, &app.data, true, false, &mut String::new());
                     } else {
                         app.devices(ui, tab == 2);
                     }

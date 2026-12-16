@@ -208,6 +208,7 @@ impl App {
         s.gpu = Some((40. + 1.5 * (t * 0.92).sin() + 3. * (t * 0.29).sin()).round());
         s.liquid = Some((31. + 0.8 * (t * 0.47).cos() + 0.5 * (t * 0.29).cos()).round());
         s.pump = Some((2284. + 18. * (t * 1.64).sin() + 13. * (t * 0.31).cos()) as u32);
+        s.record_temperatures();
         if let Some(p) = s.fans.first_mut() {
             p.rpm = s.pump
         }

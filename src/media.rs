@@ -22,8 +22,10 @@ mod foundation;
 mod legacy;
 mod movie;
 mod picture;
+mod widgets;
 pub(crate) use movie::preview_frames;
 pub(crate) use picture::FEATHER;
+pub(crate) use widgets::widget_image;
 mod pixels;
 struct Temporary(PathBuf);
 impl Drop for Temporary {
@@ -454,6 +456,16 @@ fn render_layers(
         let y = l.y.clamp(-3000., 3000.) as i64;
         let color = rgba(&l.color);
         match l.kind {
+            WIDGET => {
+                if let Some(w) = &l.widget {
+                    blend(
+                        &mut img,
+                        &widget_image(w, &l.font_family, s, w.scale)?,
+                        x,
+                        y,
+                    );
+                }
+            }
             6 => blend(&mut img, &source(l)?, x, y),
             7 => {
                 let mut image = source(l)?;

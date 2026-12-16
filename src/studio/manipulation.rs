@@ -16,6 +16,17 @@ pub(super) struct Resize {
 impl Resize {
     pub fn apply(self, l: &mut Layer, delta: Vec2, shift: bool) {
         match l.kind {
+            WIDGET => {
+                if let Some(w) = &mut l.widget {
+                    let (width, height) = w.size();
+                    w.scale = if self.vertical {
+                        (self.size.y + delta.y) / height
+                    } else {
+                        (self.size.x + delta.x) / width
+                    };
+                    l.fit_widget();
+                }
+            }
             0 => {
                 let ratio = if self.vertical {
                     delta.y / self.size.y.max(1.)

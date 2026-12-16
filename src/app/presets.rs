@@ -94,6 +94,21 @@ impl App {
         ctx.request_repaint();
     }
 
+    pub(super) fn store_widgets(&mut self) {
+        // Saving a reusable design must not commit unrelated profile or display edits.
+        let mut stored = self.saved.clone();
+        stored.widgets.clone_from(&self.cfg.widgets);
+        if !self.demo
+            && let Err(err) = save(&self.dir, &stored)
+        {
+            self.cfg.widgets.clone_from(&self.saved.widgets);
+            self.status.error(format!("Couldn't save widgets. {err}"));
+            return;
+        }
+        self.saved = stored;
+        self.status.flash("Widget library updated");
+    }
+
     // Write just the library and current layout. Saving a preset must not
     // enable a device, send an OLED frame, or persist an unrelated profile edit.
     fn store_presets(&mut self, mut next: Settings, message: String) -> bool {
@@ -423,6 +438,43 @@ mod tests {
     }
 
     #[test]
+    fn widget_library_survives_restart_without_applying_other_edits() {
+        let mut app = App::new(true, None);
+        let dir = std::env::temp_dir().join(format!("silah-test-widgets-{}", std::process::id()));
+        app.dir = dir.clone();
+        app.demo = false;
+        let original = app.saved.clone();
+        let mut widget = crate::model::Widget::new(ORBIT, 2);
+        widget.layout = 1;
+        widget.slots[0].limit = 70;
+        let layer = Layer::new_widget(widget);
+        app.cfg.widgets.push(WidgetTemplate {
+            name: "Custom dials".into(),
+            scene: crate::model::Scene {
+                layers: vec![layer.clone()],
+                ..Default::default()
+            },
+        });
+        app.cfg.state.automatic_cooling = !original.state.automatic_cooling;
+        app.cfg.state.display_composition.layers.insert(0, layer);
+        app.store_widgets();
+        let (stored, err) = load(&dir);
+        assert!(err.is_empty());
+        assert_eq!(stored.widgets, app.cfg.widgets);
+        assert_eq!(stored.state, original.state);
+        assert_ne!(app.saved.state, app.cfg.state);
+        app.cfg.create_preset("Dials".into());
+        save(&dir, &app.cfg).unwrap();
+        let (restored, _) = load(&dir);
+        assert_eq!(restored.display_presets, app.cfg.display_presets);
+        assert_eq!(
+            restored.state.display_composition,
+            app.cfg.state.display_composition
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn preset_save_writes_only_layouts_and_preserves_profile_selection() {
         let mut app = App::new(true, None);
         let ctx = Context::default();
@@ -646,14 +698,8 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                app.studio.ui(
-                    ui,
-                    &mut app.cfg.state,
-                    &app.data,
-                    true,
-                    false,
-                    &mut String::new(),
-                );
+                app.studio
+                    .ui(ui, &mut app.cfg, &app.data, true, false, &mut String::new());
             },
         );
         out.textures_delta.clear();

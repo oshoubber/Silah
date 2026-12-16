@@ -97,6 +97,7 @@ impl Controller {
                         }
                         // Count polls even on plateaus. UI notifications can repeat the same sample.
                         readings.sample = readings.sample.wrapping_add(1);
+                        readings.record_temperatures();
                         *out.lock().unwrap() = readings.clone();
                         let _ = ctx.try_send(());
                         let interval = Duration::from_millis(s.poll_interval_ms.clamp(750, 10000));

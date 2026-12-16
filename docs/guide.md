@@ -90,6 +90,14 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 - With no selected media under the pointer, scrolling targets the top layer. It changes the size of manual text or resizes a shape around its center. One continuous scroll gesture takes one **Undo**.
 - Choose **Send to display** to send the layout without changing the saved profile. Hold the screen position buttons to move the panel. Text rendering may differ slightly from the preview.
 
+### Temperature widgets
+
+Choose **Add layer → Widgets**, pick **Single**, **Pair** or **Trio**, then click a design. **Relic** frames the readings in gold, **Spine** uses a colored rail, **Orbit** shows dials and **Pulse** plots recent temperatures. Pulse builds its history as Silah collects readings.
+
+- In the Inspector, select a reading to change its sensor, color or dial maximum. Use **+ Add**, **Up**, **Down** and **Remove** to arrange up to eight readings in a column, row or grid.
+- Drag the widget to move it. Scroll over it or drag its corner to scale it. **Ungroup into layers** gives each reading its own independently editable widget.
+- Select a widget or a group and choose **Save as widget**. Find it under **My widgets** in the gallery. Each copy can be edited independently.
+
 ### Video and troubleshooting
 
 H.264 MP4 with even dimensions is the recommended format. Silah uses Windows Media Foundation for video and decodes GIFs in Rust. Other video formats depend on installed codecs. Windows N needs the Media Feature Pack to prepare new video.

@@ -1,10 +1,12 @@
 pub(crate) mod library;
+mod widgets;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
+pub use widgets::*;
 
 pub const RAD: &str = "group:radiator";
 pub const HEADERS: [&str; 2] = ["/lpc/it8696e/0/control/1", "/lpc/it8696e/0/control/3"];
@@ -101,7 +103,7 @@ pub const EFFECTS: [&str; 8] = [
     "Tide",
     "Off",
 ];
-pub const KINDS: [&str; 9] = [
+pub const KINDS: [&str; 10] = [
     "Text",
     "CPU Temp",
     "GPU Temp",
@@ -111,6 +113,7 @@ pub const KINDS: [&str; 9] = [
     "SVG",
     "Media",
     "Clock",
+    "Widgets",
 ];
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
@@ -118,6 +121,8 @@ pub const KINDS: [&str; 9] = [
 pub struct Settings {
     pub profiles: Vec<Profile>,
     pub display_presets: Vec<DisplayPreset>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub widgets: Vec<WidgetTemplate>,
     pub active_profile_id: Option<String>,
     pub disable_l_connect_on_startup: bool,
     #[serde(flatten)]
@@ -248,6 +253,8 @@ pub struct Scene {
 #[serde(default, rename_all = "PascalCase")]
 pub struct Layer {
     pub kind: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub widget: Option<Box<Widget>>,
     pub name: String,
     pub text: String,
     pub svg_path: Option<String>,
@@ -273,6 +280,7 @@ impl Default for Layer {
     fn default() -> Self {
         Self {
             kind: 0,
+            widget: None,
             name: "Text".into(),
             text: "Text".into(),
             svg_path: None,
@@ -343,10 +351,10 @@ impl Layer {
         self.kind == 7 && self.path().is_some_and(|p| is_video(Path::new(p)))
     }
     pub fn live(&self) -> bool {
-        matches!(self.kind, 1..=3 | 8)
+        matches!(self.kind, 1..=3 | 8 | WIDGET)
     }
     pub fn uses_font(&self) -> bool {
-        !matches!(self.kind, 4..=7)
+        !matches!(self.kind, 4..=7 | WIDGET)
     }
     pub fn label(&self, s: &Snapshot) -> String {
         match self.kind {
@@ -354,6 +362,10 @@ impl Layer {
             2 => degrees(s.gpu),
             3 => degrees(s.liquid),
             8 => clock(),
+            WIDGET => self
+                .widget
+                .as_ref()
+                .map_or_else(String::new, |w| w.signature(s)),
             _ => self.text.clone(),
         }
     }
@@ -470,6 +482,8 @@ pub struct Output {
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub sample: u64,
+    #[serde(default)]
+    pub trends: Vec<TemperatureSample>,
     pub cpu: Option<f32>,
     pub liquid: Option<f32>,
     pub gpu: Option<f32>,
@@ -565,6 +579,10 @@ impl Scene {
         for l in &mut self.layers {
             // Upgrade legacy default names, including copies, without renaming custom layers.
             l.set_sensor(l.kind);
+            if l.kind == WIDGET {
+                l.widget.get_or_insert_with(Default::default).normalize();
+                l.fit_widget();
+            }
             l.width = l.width.clamp(1., 4576.);
             l.height = l.height.clamp(1., 2160.);
             l.font_size = l.font_size.clamp(4., 600.);
@@ -728,6 +746,9 @@ pub fn load(dir: &Path) -> (Settings, String) {
             }
             for preset in &mut cfg.display_presets {
                 preset.scene.normalize();
+            }
+            for template in &mut cfg.widgets {
+                template.scene.normalize();
             }
             cfg.normalize_presets();
             // Never disarm cooling because an older layout's media is offline.

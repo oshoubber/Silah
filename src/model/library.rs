@@ -122,7 +122,8 @@ pub(super) fn protect(dir: &Path, cfg: &mut Settings) -> io::Result<()> {
         std::iter::once(&mut cfg.state).chain(cfg.profiles.iter_mut().map(|p| &mut p.state));
     let scenes = states
         .flat_map(|s| std::iter::once(&mut s.display_composition).chain(&mut s.custom_display))
-        .chain(cfg.display_presets.iter_mut().map(|p| &mut p.scene));
+        .chain(cfg.display_presets.iter_mut().map(|p| &mut p.scene))
+        .chain(cfg.widgets.iter_mut().map(|p| &mut p.scene));
     for scene in scenes {
         let files = scene
             .layers
