@@ -225,12 +225,11 @@ impl Default for Light {
 pub struct Picture {
     pub blend: bool,
     pub vibrance: i8,
-    pub saturation: i8,
     pub contrast: i8,
 }
 impl Picture {
     pub fn color_changed(self) -> bool {
-        self.vibrance != 0 || self.saturation != 0 || self.contrast != 0
+        self.vibrance != 0 || self.contrast != 0
     }
 }
 
@@ -548,7 +547,6 @@ impl Scene {
 
     fn normalize(&mut self) {
         self.picture.vibrance = self.picture.vibrance.clamp(-100, 100);
-        self.picture.saturation = self.picture.saturation.clamp(-100, 100);
         self.picture.contrast = self.picture.contrast.clamp(-100, 100);
         if self.layers.iter().all(|l| l.kind != 7)
             && let Some(path) = self.background_path.take().filter(|p| !p.is_empty())
@@ -761,6 +759,17 @@ pub fn save(dir: &Path, cfg: &Settings) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_picture_drops_saturation_without_losing_other_settings() {
+        let picture: Picture =
+            serde_json::from_str(r#"{"Vibrance":26,"Saturation":75,"Contrast":-14,"Blend":true}"#)
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(picture).unwrap(),
+            serde_json::json!({"Vibrance":26,"Contrast":-14,"Blend":true})
+        );
+    }
+
     #[test]
     fn pending_speed_tracks_only_the_active_controls() {
         let mut live = State {

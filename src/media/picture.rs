@@ -63,10 +63,9 @@ pub(super) fn blend_video(data: &mut [u8]) {
 impl Picture {
     // Match the studio-range BT.601 conversion in pixels.rs. Contrast changes
     // luma around middle gray. Vibrance tapers off as chroma approaches full scale.
-    pub(crate) fn factors(self) -> [f32; 3] {
+    pub(crate) fn factors(self) -> [f32; 2] {
         [
             f32::from(self.vibrance) / 100.,
-            1. + f32::from(self.saturation) / 100.,
             1. + f32::from(self.contrast) / 100.,
         ]
     }
@@ -75,12 +74,12 @@ impl Picture {
         if !self.color_changed() {
             return;
         }
-        let [vibrance, saturation, contrast] = self.factors();
+        let [vibrance, contrast] = self.factors();
         for pixel in image.pixels_mut() {
             let [r, g, b, _] = pixel.0.map(f32::from);
             let y = 0.299 * r + 0.587 * g + 0.114 * b;
             let chroma = ((b - y).abs() / 0.886).max((r - y).abs() / 0.701) / 255.;
-            let scale = saturation * (1. + vibrance * (1. - chroma.min(1.)));
+            let scale = 1. + vibrance * (1. - chroma.min(1.));
             let light = ((y - 127.5) * contrast + 127.5).clamp(0., 255.);
             for c in &mut pixel.0[..3] {
                 *c = (light + (f32::from(*c) - y) * scale).round() as u8;
@@ -92,7 +91,7 @@ impl Picture {
         if !self.color_changed() {
             return;
         }
-        let [vibrance, saturation, contrast] = self.factors();
+        let [vibrance, contrast] = self.factors();
         let (y, uv) = data.split_at_mut(data.len() / 3 * 2);
         if self.contrast != 0 {
             for luma in y {
@@ -100,12 +99,12 @@ impl Picture {
                 *luma = adjusted.round().clamp(16., 235.) as u8;
             }
         }
-        if self.saturation != 0 || self.vibrance != 0 {
+        if self.vibrance != 0 {
             for pair in uv.as_chunks_mut::<2>().0 {
                 let u = f32::from(pair[0]) - 128.;
                 let v = f32::from(pair[1]) - 128.;
                 let chroma = (u.abs().max(v.abs()) / 112.).min(1.);
-                let scale = saturation * (1. + vibrance * (1. - chroma));
+                let scale = 1. + vibrance * (1. - chroma);
                 let channel = |n: f32| (128. + n * scale).round().clamp(16., 240.) as u8;
                 pair[0] = channel(u);
                 pair[1] = channel(v);
@@ -123,11 +122,9 @@ mod tests {
     #[test]
     fn picture_adjustments_match_video_and_keep_alpha() {
         let source = RgbaImage::from_pixel(2, 2, Rgba([141, 90, 80, 184]));
-        for (vibrance, saturation, contrast) in [(0, 0, 0), (90, 0, 0), (0, -100, 0), (-30, 50, 42)]
-        {
+        for (vibrance, contrast) in [(0, 0), (90, 0), (-100, 0), (0, -100), (-30, 42)] {
             let picture = Picture {
                 vibrance,
-                saturation,
                 contrast,
                 blend: false,
             };
@@ -142,8 +139,8 @@ mod tests {
             if !picture.color_changed() {
                 assert_eq!(image, source);
             }
-            if saturation == -100 {
-                assert_eq!([r, g], [b, b]);
+            if vibrance == -100 {
+                assert!(r > b && r - b < 20);
             }
             if vibrance > 0 {
                 assert!(r > 141 && b < 80);
@@ -189,11 +186,11 @@ mod tests {
         let output = crate::media::render(&scene, &snapshot, false, true).unwrap();
         assert_eq!(output[(540, 1504)].0, [0, 255, 0, 255]);
         assert_eq!(output[(100, 1504)].0, [128, 0, 128, 255]);
-        scene.picture.saturation = -100;
+        scene.picture.contrast = -100;
         let card = crate::media::preset_preview(&scene, &snapshot).unwrap();
         assert_eq!(card.dimensions(), (458, 216));
         assert_eq!(card[(301, 108)].0, [0, 255, 0, 255]);
-        assert_eq!(card[(40, 50)][0], card[(40, 50)][2]);
+        assert_eq!(card[(40, 50)].0, [255, 51, 51, 255]);
         scene.layers[1].media_region = 0;
         assert!(!scene.blending());
         std::fs::remove_dir_all(dir).unwrap();

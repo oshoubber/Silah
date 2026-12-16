@@ -194,8 +194,8 @@ pub fn send_button(ui: &mut Ui, sending: bool) -> Response {
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("Save settings and send this composition to the OLED");
     }
-    response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, false, "Loading"));
-    let text = ui.painter().layout_no_wrap("Loading".into(), font, BLUE);
+    response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, false, "Saving"));
+    let text = ui.painter().layout_no_wrap("Saving".into(), font, BLUE);
     let start = center - vec2((text.size().x + 26.) * 0.5, text.size().y * 0.5);
     let spinner = pos2(start.x + text.size().x + 17., center.y);
     ui.painter().galley(start, text, BLUE);
@@ -571,7 +571,7 @@ pub fn slider_with_action<T: emath::Numeric>(
     }
 }
 #[test]
-fn loading_replaces_send_in_place_and_prevents_repeat_clicks() {
+fn saving_replaces_send_in_place_and_prevents_repeat_clicks() {
     for scale in [1., 1.25, 2.] {
         let ctx = Context::default();
         theme(&ctx);
@@ -618,14 +618,7 @@ fn loading_replaces_send_in_place_and_prevents_repeat_clicks() {
                     _ => {}
                 }
             }
-            assert_eq!(
-                labels,
-                [if sending {
-                    "Loading"
-                } else {
-                    "Send to display"
-                }]
-            );
+            assert_eq!(labels, [if sending { "Saving" } else { "Send to display" }]);
             assert_eq!(arc.is_some(), sending);
             (rect, clicked, arc)
         };

@@ -50,7 +50,7 @@ pub fn paint_media(
         p.image(id, dst, uv, Color32::WHITE);
         return;
     };
-    let [vibrance, saturation, contrast] = picture.factors();
+    let [vibrance, contrast] = picture.factors();
     p.add(PaintCallback {
         rect: dst,
         callback: Arc::new(CallbackFn::new(move |info, painter| {
@@ -80,7 +80,7 @@ pub fn paint_media(
                     uv.width(),
                     -uv.height(),
                 );
-                gl.uniform_3_f32(f.factors.as_ref(), vibrance, saturation, contrast);
+                gl.uniform_2_f32(f.factors.as_ref(), vibrance, contrast);
                 if let Some((other, crop, front)) = peer
                     && let Some(other) = painter.texture(other)
                 {

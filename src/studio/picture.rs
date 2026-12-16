@@ -64,7 +64,6 @@ pub(super) fn controls(
                 ui.separator();
                 for (name, value) in [
                     ("Vibrance", &mut picture.vibrance),
-                    ("Saturation", &mut picture.saturation),
                     ("Contrast", &mut picture.contrast),
                 ] {
                     slider(ui, name, value, -100..=100, 1., "%");
@@ -142,7 +141,8 @@ fn picture_popup_blend_and_reset_fit_compact_layouts() {
         frame(Some(header.right_top() + vec2(-14., 14.)), true);
         frame(None, true);
         let (_, labels) = frame(None, true);
-        for name in ["Vibrance", "Saturation", "Contrast", "Blend curve"] {
+        assert!(!labels.contains_key("Saturation"));
+        for name in ["Vibrance", "Contrast", "Blend curve"] {
             assert!(labels.contains_key(name), "{labels:?}");
         }
         let toggle = labels["Blend curve"].left_center() - vec2(31., 0.);

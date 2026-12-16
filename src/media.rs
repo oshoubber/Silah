@@ -631,18 +631,29 @@ mod tests {
             .save(&still)
             .unwrap();
         mixed.layers[2].media_path = Some(still.to_string_lossy().into_owned());
-        mixed.picture.saturation = -100;
+        mixed.picture.contrast = -100;
         let mixed_file = prepare(&mixed, &dir, &stop, |_| {}).unwrap().unwrap();
         let pixels = decode(&mixed_file);
-        for (x, expected) in [(500, 29u8), (1504, 53), (1920, 76)] {
+        // At zero contrast, video blue has mid-gray luma and retains its UV.
+        // It mixes with the clamped red still before conversion back to RGB.
+        for (x, expected) in [
+            (500, [99, 99, 255]),
+            (1504, [177, 75, 203]),
+            (1920, [255, 51, 51]),
+        ] {
             let rgb = &pixels[(x * 1080 + 540) * 3..][..3];
-            assert!(rgb.iter().all(|v| v.abs_diff(expected) < 9), "{x} {rgb:?}");
+            assert!(
+                rgb.iter()
+                    .zip(expected)
+                    .all(|(v, want)| v.abs_diff(want) < 9),
+                "{x} {rgb:?}"
+            );
         }
         stop.store(true, Ordering::Relaxed);
         scene.picture.blend = false;
-        scene.picture.saturation = -100;
+        scene.picture.vibrance = -100;
         assert!(prepare(&scene, &dir, &stop, |_| {}).is_err());
-        scene.picture.saturation = 0;
+        scene.picture.vibrance = 0;
         scene.layers[1].media_zoom = 2.;
         assert!(prepare(&scene, &dir, &stop, |_| {}).is_err());
         fs::remove_dir_all(dir).unwrap();

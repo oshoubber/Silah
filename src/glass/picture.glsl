@@ -4,7 +4,7 @@ uniform sampler2D peer;
 uniform vec4 peerUv;
 uniform float seam;
 uniform vec4 rect, uv;
-uniform vec3 factors;
+uniform vec2 factors;
 out vec4 color;
 
 vec4 adjusted(sampler2D source, vec2 at) {
@@ -14,8 +14,8 @@ vec4 adjusted(sampler2D source, vec2 at) {
     vec3 rgb = pixel.rgb / max(pixel.a, 0.00001);
     float y = dot(rgb, vec3(0.299, 0.587, 0.114));
     float chroma = max(abs(rgb.b - y) / 0.886, abs(rgb.r - y) / 0.701);
-    float scale = factors.y * (1.0 + factors.x * (1.0 - min(chroma, 1.0)));
-    float light = clamp((y - 0.5) * factors.z + 0.5, 0.0, 1.0);
+    float scale = 1.0 + factors.x * (1.0 - min(chroma, 1.0));
+    float light = clamp((y - 0.5) * factors.y + 0.5, 0.0, 1.0);
     return vec4(clamp(light + (rgb - y) * scale, 0.0, 1.0) * pixel.a, pixel.a);
 }
 
