@@ -36,7 +36,11 @@ Open **Settings → About Silah** to check now or turn off daily checks. If Wind
 
 The graph shows temperature in °C along the bottom and target speed in percent on the left. Hover over a point or drag it to see both values. The green line marks the current temperature.
 
-Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. Click **Apply** in the same panel to try the selected speed immediately. **Save profile** writes the profile for future launches and profile switches. **Revert** undoes an unsaved trial. The button stays gray until the speed settings differ from the current selection. The Fan control switch affects all assigned outputs. The curve is shared. Select the temperature source for each output separately. Drag curve points or right-click to enter a value or remove a point.
+Choose an output, then select **Device default**, **Fixed speed** or **Temperature curve**. Click **Apply** in the same panel to try the selected speed immediately. **Save profile** writes the profile for future launches and profile switches. **Revert** undoes an unsaved trial. The button stays gray until the speed settings differ from the current selection. The Fan control switch affects all assigned outputs. The curve is shared. Select the temperature source for each output separately.
+
+- **Shift-click** points to move them together. Raising a point lifts lower points to its right. Lowering it brings down higher points to its left.
+- Right-click a point to adjust its temperature or speed, type an exact value or choose **Remove**. **Add point** extends the right end by up to 5°C at the same speed, up to 120°C.
+- **Ctrl+Z** undoes one edit, including all points moved during a drag. Use **Apply** to send the edited curve to the hardware.
 
 - **Identify** runs an eligible fan output at full speed for five seconds. This excludes the pump.
 - **Rename** edits the name in the device header. Press Enter or click **Done** to finish, or Escape to cancel.
@@ -73,7 +77,8 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 - The floppy disk beside the picker saves the current preset. With no preset selected, it lets you name the current canvas. **Save profile** remembers the selected preset, layout, brightness and other settings for this profile. Use **Undo** to recover edits after switching. Keep linked media files in place.
 - Drop media onto the canvas or choose **Add layer**. Drag layers to move them. Clock, CPU, GPU and liquid temperature boxes fit their readings automatically. Drag anywhere in a box to move it and change its font size in the Inspector. Drag rows in **Layers** to change the stacking order.
 - Select a temperature layer and choose **CPU**, **GPU** or **Liquid** under **Temperature sensor** in the Inspector. Changing a copied reading updates its default layer name and preserves custom names.
-- Drag the corner of manual text to change the font size. Hold **Shift** while resizing an ellipse or rectangle for a perfect circle or square. Center guides appear when you drag a layer into another object or near a screen center.
+- Click the **Color** swatch to choose a hue and shade. Adjust **Opacity** directly in the Inspector, from transparent at 0% to fully opaque at 100%.
+- Drag the corner of manual text to change the font size. Hold **Shift** while resizing an ellipse or rectangle for a perfect circle or square. Drag a layer or group near the center of another object, either screen or the full canvas to snap to its guides.
 - Press **←** or **→** to move the selection by one OLED pixel, or hold **Shift** for ten. Duplicating a whole group creates a separately movable group.
 - Drop a layer onto a group heading or between its indented rows to join it. Drop it outside the group to detach it. Select the group heading to rename it in the Inspector. Drag the heading to move the whole group.
 - For text, clocks and live readings, open **Typeface** to search installed Windows font families. Use ↑ and ↓ to preview each font on the selected layer. Click or press Enter to keep it, or Escape to cancel. Reopen the list after installing a font.

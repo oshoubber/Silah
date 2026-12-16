@@ -73,72 +73,108 @@ pub(super) fn nudge(ui: &Ui, canvas: &Response, stack_focus: bool) -> f32 {
     })
 }
 
-// Paint in the editor after the artwork. Neither snapping nor guide geometry
-// belongs in the scene sent to the display.
-pub(super) fn guides(
-    p: &Painter,
-    screen: Rect,
-    seam: f32,
-    moving: Rect,
-    objects: impl Iterator<Item = Rect>,
-) {
-    let center = moving.center();
-    let pixel = screen.width() / media::W as f32;
-    let stroke = |distance: f32| {
-        if distance.abs() <= pixel * 0.51 {
-            Stroke::new(1.5, Color32::from_rgb(99, 255, 191))
-        } else {
-            Stroke::new(1., BLUE.gamma_multiply(0.75))
-        }
-    };
-    for x in [
+// Distances are in preview points, independent of the OLED scale.
+const SNAP: f32 = 4.;
+
+fn centers(screen: Rect, seam: f32) -> [f32; 3] {
+    [
         (screen.left() + seam) * 0.5,
         screen.center().x,
         (seam + screen.right()) * 0.5,
-    ] {
-        if (center.x - x).abs() <= 10. {
-            p.vline(x, screen.y_range(), stroke(center.x - x));
-        }
-    }
-    let y = screen.center().y;
-    if (center.y - y).abs() <= 10. {
-        p.hline(screen.x_range(), y, stroke(center.y - y));
-    }
-    // The closest containing object wins for concentric rings and groups.
-    let mut inside = None;
-    let mut nearest = f32::INFINITY;
-    let mut aligned = [None, None];
-    let mut distances = [f32::INFINITY; 2];
-    for object in objects {
-        let d = object.center() - center;
-        if object.contains(center) && d.length_sq() < nearest {
-            inside = Some(object);
-            nearest = d.length_sq();
-        }
-        for axis in 0..2 {
-            if d[axis].abs() < 4. && d.length_sq() < distances[axis] {
-                distances[axis] = d.length_sq();
-                aligned[axis] = Some(object);
+    ]
+}
+
+#[derive(Default)]
+pub(super) struct Targets {
+    inside: Option<Rect>,
+    aligned: [Option<Rect>; 2],
+}
+
+impl Targets {
+    pub fn new(center: Pos2, objects: impl Iterator<Item = Rect>) -> Self {
+        let mut result = Self::default();
+        let mut nearest = f32::INFINITY;
+        let mut distances = [f32::INFINITY; 2];
+        for object in objects {
+            let d = object.center() - center;
+            if object.contains(center) && d.length_sq() < nearest {
+                result.inside = Some(object);
+                nearest = d.length_sq();
+            }
+            for axis in 0..2 {
+                if d[axis].abs() <= SNAP && d[axis].abs() < distances[axis] {
+                    distances[axis] = d[axis].abs();
+                    result.aligned[axis] = Some(object);
+                }
             }
         }
+        result
     }
-    if let Some(target) = inside.or(aligned[0]) {
-        let x = target.center().x;
-        p.vline(
-            x,
-            target.union(moving).expand(6.).y_range(),
-            stroke(center.x - x),
-        );
+
+    pub fn snap(&self, mut center: Pos2, screen: Rect, seam: f32) -> Pos2 {
+        for axis in 0..2 {
+            let mut best = SNAP;
+            let mut target = center[axis];
+            let mut consider = |value: f32| {
+                let distance = (center[axis] - value).abs();
+                if distance <= best {
+                    best = distance;
+                    target = value;
+                }
+            };
+            if axis == 0 {
+                for x in centers(screen, seam) {
+                    consider(x);
+                }
+            } else {
+                consider(screen.center().y);
+            }
+            if let Some(other) = self.aligned[axis] {
+                consider(other.center()[axis]);
+            }
+            center[axis] = target;
+        }
+        center
     }
-    if let Some(target) = inside.or(aligned[1]) {
-        let y = target.center().y;
-        p.hline(
-            target.union(moving).expand(6.).x_range(),
-            y,
-            stroke(center.y - y),
-        );
-    }
-    if let Some(target) = inside {
-        p.circle_stroke(center, 3., stroke(center.distance(target.center())));
+
+    pub fn paint(&self, p: &Painter, screen: Rect, seam: f32, moving: Rect) {
+        let center = moving.center();
+        let pixel = screen.width() / media::W as f32;
+        let stroke = |distance: f32| {
+            if distance.abs() <= pixel * 0.51 {
+                Stroke::new(1.5, Color32::from_rgb(99, 255, 191))
+            } else {
+                Stroke::new(1., BLUE.gamma_multiply(0.75))
+            }
+        };
+        for x in centers(screen, seam) {
+            if (center.x - x).abs() <= 10. {
+                p.vline(x, screen.y_range(), stroke(center.x - x));
+            }
+        }
+        let y = screen.center().y;
+        if (center.y - y).abs() <= 10. {
+            p.hline(screen.x_range(), y, stroke(center.y - y));
+        }
+        let Self { inside, aligned } = *self;
+        if let Some(target) = aligned[0].or(inside) {
+            let x = target.center().x;
+            p.vline(
+                x,
+                target.union(moving).expand(6.).y_range(),
+                stroke(center.x - x),
+            );
+        }
+        if let Some(target) = aligned[1].or(inside) {
+            let y = target.center().y;
+            p.hline(
+                target.union(moving).expand(6.).x_range(),
+                y,
+                stroke(center.y - y),
+            );
+        }
+        if let Some(target) = inside {
+            p.circle_stroke(center, 3., stroke(center.distance(target.center())));
+        }
     }
 }

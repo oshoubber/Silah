@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod confirmation;
+mod curve;
 mod dashboard;
 mod devices;
 mod feedback;
@@ -57,6 +58,7 @@ pub struct App {
     fan: String,
     light: String,
     studio: Studio,
+    curve_editor: curve::Editor,
     presets: presets::Picker,
     profile_name: String,
     delete: bool,
@@ -277,6 +279,7 @@ impl App {
             fan,
             light: String::new(),
             studio: Studio::default(),
+            curve_editor: curve::Editor::default(),
             presets: Default::default(),
             profile_name,
             delete: false,
@@ -412,6 +415,7 @@ impl App {
             .unwrap_or(next.state);
         self.cfg.normalize_presets();
         self.studio.reset();
+        self.curve_editor = curve::Editor::default();
         self.rename.clear();
         self.status.flash(message);
         ctx.request_repaint();
@@ -520,6 +524,7 @@ impl App {
         }
         self.cfg = self.saved.clone();
         self.studio.reset();
+        self.curve_editor = curve::Editor::default();
         self.profile_name = self
             .cfg
             .profiles
@@ -1015,236 +1020,10 @@ impl eframe::App for App {
         }
     }
 }
-fn curve_handle(p: &Painter, at: Pos2, hot: f32, press: f32) {
-    let radius = 5.8 + 1.4 * hot - 0.7 * press;
-    crate::hardware::glow(
-        p,
-        at,
-        Vec2::splat(12. + 4. * hot),
-        BLUE.gamma_multiply(0.48 + 0.36 * hot),
-    );
-    // A white highlight falls off toward the cool lower edge. The last
-    // half-pixel feathers the perimeter without a dark outline.
-    const N: u32 = 32;
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(at - vec2(0.18, 0.32) * radius, Color32::WHITE);
-    for (ring, distance) in [radius - 1., radius, radius + 0.65].into_iter().enumerate() {
-        let base = 1 + ring as u32 * N;
-        for i in 0..N {
-            let d = Vec2::angled(std::f32::consts::TAU * i as f32 / N as f32);
-            let shade = (0.5 + 0.42 * d.y + 0.12 * d.x).clamp(0., 1.);
-            let color = match ring {
-                0 => TEXT.lerp_to_gamma(Color32::from_rgb(138, 216, 237), shade),
-                1 => Color32::WHITE.lerp_to_gamma(Color32::from_rgb(84, 179, 211), shade),
-                _ => Color32::TRANSPARENT,
-            };
-            mesh.colored_vertex(at + d * distance, color);
-            let a = base + i;
-            let b = base + (i + 1) % N;
-            if ring == 0 {
-                mesh.add_triangle(0, a, b);
-            } else {
-                mesh.add_triangle(a - N, a, b);
-                mesh.add_triangle(a - N, b, b - N);
-            }
-        }
-    }
-    p.add(mesh);
-}
-
-fn curve(ui: &mut Ui, points: &mut Vec<Point>, temp: Option<f32>) {
-    let (r, _) = ui.allocate_exact_size(
-        vec2(
-            ui.available_width(),
-            (ui.available_height() - 56.).clamp(152., 350.),
-        ),
-        Sense::hover(),
-    );
-    let p = ui.painter().clone();
-    p.rect_filled(r, 12, Color32::from_black_alpha(86));
-    let b = Rect::from_min_max(r.min + vec2(47., 19.), r.max - vec2(25., 33.));
-    let lo = points
-        .first()
-        .map_or(20., |p| p.temperature.min(20.))
-        .clamp(0., 20.);
-    let hi = points
-        .last()
-        .map_or(50., |p| p.temperature.max(50.))
-        .min(120.);
-    let x = |t: f32| remap_clamp(t, lo..=hi, b.x_range());
-    let y = |d: f32| remap_clamp(d, 20.0..=100., b.bottom()..=b.top());
-    for d in (20..=100).step_by(20) {
-        let h = y(d as f32);
-        p.hline(b.x_range(), h, (1., LINE));
-        p.text(
-            pos2(b.left() - 8., h),
-            Align2::RIGHT_CENTER,
-            format!("{d}%"),
-            FontId::proportional(11.),
-            DIM,
-        );
-    }
-    let intervals = (b.width() / 52.).floor().clamp(2., 8.);
-    let step = ((hi - lo) / (5. * intervals)).ceil() as usize * 5;
-    for v in (0..=120).step_by(step) {
-        let v = v as f32;
-        if !(lo..=hi).contains(&v) {
-            continue;
-        }
-        p.vline(x(v), b.y_range(), (1., LINE.gamma_multiply(0.55)));
-        p.text(
-            pos2(x(v), b.bottom() + 17.),
-            Align2::CENTER_CENTER,
-            format!("{v:.0}°C"),
-            FontId::proportional(11.),
-            DIM,
-        );
-    }
-    if let Some(t) = temp {
-        p.vline(x(t), b.y_range(), (1., MINT));
-    }
-    let position = |p: &Point| pos2(x(p.temperature), y(p.duty));
-    let mut del = None;
-    let mut handles = Vec::with_capacity(points.len());
-    let mut active = None;
-    for i in 0..points.len() {
-        let dot = position(&points[i]);
-        let a = ui
-            .interact(
-                Rect::from_center_size(dot, vec2(21., 21.)),
-                ui.scope_id().with(i),
-                Sense::click_and_drag(),
-            )
-            .on_hover_cursor(CursorIcon::Grab);
-        let hot = motion(
-            ui,
-            a.id.with("hot"),
-            a.hovered() || a.dragged() || a.has_focus(),
-        );
-        let press = motion(ui, a.id.with("press"), a.is_pointer_button_down_on());
-        handles.push((hot, press));
-        if a.hovered() || a.dragged() {
-            active = Some(i);
-        }
-        if a.dragged()
-            && let Some(pos) = a.interact_pointer_pos()
-        {
-            let min = if i == 0 {
-                0.
-            } else {
-                points[i - 1].temperature + 1.
-            };
-            let max = points.get(i + 1).map_or(120., |v| v.temperature - 1.);
-            if min <= max {
-                points[i].temperature = remap_clamp(pos.x, b.x_range(), lo..=hi)
-                    .round()
-                    .clamp(min, max)
-            }
-            points[i].duty = remap_clamp(pos.y, b.y_range(), 100.0..=20.).round();
-        }
-        a.context_menu(|ui| {
-            ui.add(
-                DragValue::new(&mut points[i].temperature)
-                    .range(0.0..=120.)
-                    .suffix(" °C"),
-            );
-            ui.add(
-                DragValue::new(&mut points[i].duty)
-                    .range(20.0..=100.)
-                    .suffix("%"),
-            );
-            if points.len() > 2 && button(ui, "Remove point").clicked() {
-                del = Some(i);
-                ui.close();
-            }
-        });
-        a.on_hover_text("Right-click to edit");
-    }
-    // Draw from the updated values, with every join behind the handles.
-    for pair in points.windows(2) {
-        let [a, z] = [position(&pair[0]), position(&pair[1])];
-        dashboard::fill_under(&p, a, z, b.bottom(), BLUE);
-        p.line_segment([a, z], (2.5, BLUE));
-    }
-    for (point, &(hot, _)) in points.iter().zip(&handles) {
-        if hot > 0. {
-            let dot = position(point);
-            let guide = (1., BLUE.gamma_multiply(0.52 * hot));
-            p.hline(b.left()..=dot.x, dot.y, guide);
-            p.vline(dot.x, dot.y..=b.bottom(), guide);
-        }
-    }
-    for (point, (hot, press)) in points.iter().zip(handles) {
-        curve_handle(&p, position(point), hot, press);
-    }
-    if let Some(i) = active {
-        let point = &points[i];
-        let dot = position(point);
-        let text = format!("{}°C   ·   {}%", point.temperature, point.duty);
-        let galley = p.layout_no_wrap(text, bold(12.), TEXT);
-        let size = galley.size() + vec2(18., 9.);
-        let above = dot.y > r.top() + size.y + 18.;
-        let center = dot + vec2(0., if above { -1. } else { 1. }) * (14. + size.y / 2.);
-        let center = r.shrink2(size * 0.5 + Vec2::splat(4.)).clamp(center);
-        let badge = Rect::from_center_size(center, size);
-        p.rect_filled(badge, 8, FIELD);
-        p.rect_stroke(badge, 8, (1., BLUE.gamma_multiply(0.6)), StrokeKind::Inside);
-        p.galley(badge.center() - galley.size() * 0.5, galley, TEXT);
-    }
-    if let Some(i) = del {
-        points.remove(i);
-    }
-    points.sort_by(|a, b| a.temperature.total_cmp(&b.temperature));
-}
 
 #[cfg(test)]
 mod ui_tests {
     use super::*;
-    #[test]
-    fn curve_handles_cover_all_segments_at_both_edges_and_joins() {
-        for dpi in [1., 1.5, 2.] {
-            let ctx = Context::default();
-            theme(&ctx);
-            let mut input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(330., 220.))),
-                ..Default::default()
-            };
-            input
-                .viewports
-                .get_mut(&ViewportId::ROOT)
-                .unwrap()
-                .native_pixels_per_point = Some(dpi);
-            let mut points = [(20., 20.), (35., 60.), (50., 100.)]
-                .map(|(temperature, duty)| Point { temperature, duty })
-                .to_vec();
-            let mut out = ctx.run_ui(input, |ui| {
-                CentralPanel::no_frame().show(ui, |ui| curve(ui, &mut points, None));
-            });
-            out.textures_delta.clear();
-            let mut dots = 0;
-            let mut units = false;
-            for s in out.shapes {
-                match s.shape {
-                    Shape::LineSegment { .. } => assert_eq!(dots, 0),
-                    Shape::Text(t) => units |= t.galley.text().ends_with("°C"),
-                    Shape::Mesh(m) if m.vertices.len() == 97 => {
-                        assert!(m.is_valid());
-                        assert!(s.clip_rect.contains_rect(m.calc_bounds()));
-                        assert_eq!(m.vertices[0].color, Color32::WHITE);
-                        assert!(
-                            m.vertices[65..]
-                                .iter()
-                                .all(|v| v.color == Color32::TRANSPARENT)
-                        );
-                        dots += 1;
-                    }
-                    _ => {}
-                }
-            }
-            assert!(units);
-            assert_eq!(dots, points.len());
-        }
-    }
     struct Preview {
         app: App,
         ctx: Context,

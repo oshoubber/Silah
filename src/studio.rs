@@ -36,6 +36,7 @@ pub struct Studio {
     selection: BTreeSet<usize>,
     stack_focus: bool,
     resize: Option<Resize>,
+    drag_center: Option<Pos2>,
     collapsed: BTreeSet<String>,
     group_edit: Option<(String, String)>,
     undo: VecDeque<Scene>,
@@ -514,8 +515,9 @@ impl Studio {
                 .enumerate()
                 .position(|(i, l)| bounds(studio, i, l).contains(pos))
         };
-        if !resp.dragged() {
+        if !resp.dragged() || resp.drag_started() {
             self.resize = None;
+            self.drag_center = None;
         }
         let mut zoomed = None;
         if let Some(pos) = resp.hover_pos()
@@ -603,6 +605,27 @@ impl Studio {
         } else {
             manipulation::nudge(ui, &resp, self.stack_focus)
         };
+        let x = r.left() + 1504. * z;
+        let moving_bounds = |studio: &Self, scene: &Scene| {
+            studio
+                .selection
+                .iter()
+                .copied()
+                .filter(|&i| scene.layers[i].kind != 7)
+                .map(|i| bounds(studio, i, &scene.layers[i]))
+                .reduce(Rect::union)
+        };
+        let targets = |studio: &Self, scene: &Scene, center| {
+            manipulation::Targets::new(
+                center,
+                scene
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, l)| l.kind != 7 && !studio.selection.contains(i))
+                    .map(|(i, l)| bounds(studio, i, l)),
+            )
+        };
         if let Some(resize) = self.resize
             && let Some(delta) = resp.total_drag_delta()
             && self.selection.contains(&resize.index)
@@ -613,12 +636,21 @@ impl Studio {
                 prepare(self, resize.index, l);
             }
         } else if resp.dragged() || dx != 0. {
-            let d = resp.drag_delta() / z + vec2(dx, 0.);
+            let raw = resp.drag_delta() / z + vec2(dx, 0.);
+            let mut d = raw;
+            if let Some(delta) = resp.total_drag_delta()
+                && let Some(moving) = moving_bounds(self, scene)
+            {
+                // Track the unsnapped pointer from the press. Slow drags must
+                // still escape a guide, even in subpixel steps.
+                let center = *self.drag_center.get_or_insert(moving.center()) + delta;
+                d = (targets(self, scene, center).snap(center, r, x) - moving.center()) / z;
+            }
             for &i in &self.selection {
                 let l = &mut scene.layers[i];
                 if l.kind == 7 {
                     if let Some(Some(tex)) = self.textures.get(&key(l)) {
-                        pan(l, tex.resolution_vec2(), d);
+                        pan(l, tex.resolution_vec2(), raw);
                     }
                 } else {
                     let size = extent(self, i, l);
@@ -660,24 +692,11 @@ impl Studio {
                 }
             }
         }
-        let x = r.left() + 1504. * z;
         p.vline(x, r.y_range(), (1., Color32::from_white_alpha(74)));
-        if (resp.dragged() && self.resize.is_none()) || dx != 0. {
-            let moving = self
-                .selection
-                .iter()
-                .filter(|&&i| scene.layers[i].kind != 7)
-                .map(|&i| bounds(self, i, &scene.layers[i]))
-                .reduce(Rect::union);
-            if let Some(moving) = moving {
-                let others = scene
-                    .layers
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, l)| l.kind != 7 && !self.selection.contains(i))
-                    .map(|(i, l)| bounds(self, i, l));
-                manipulation::guides(&p, r, x, moving, others);
-            }
+        if ((resp.dragged() && self.resize.is_none()) || dx != 0.)
+            && let Some(moving) = moving_bounds(self, scene)
+        {
+            targets(self, scene, moving.center()).paint(&p, r, x, moving);
         }
         if scene.layers.is_empty() {
             p.text(
@@ -737,6 +756,9 @@ impl Studio {
                 }
             }
         } else {
+            if scene.layers[i].kind != 7 {
+                ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(7.);
+            }
             ui.spacing_mut().text_edit_width = ui.available_width() - 12.;
             sub(ui, "Layer name");
             ui.text_edit_singleline(&mut scene.layers[i].name);
@@ -818,7 +840,6 @@ impl Studio {
                         control(ui, &mut l.text_shadow, "Shadow");
                     });
                 }
-                sub(ui, "Color and opacity");
                 color(ui, &mut l.color, true);
                 ui.separator();
                 let auto_size = l.uses_font();
@@ -1411,63 +1432,68 @@ mod tests {
         assert_eq!(scene.layers[0].group_name, scene.layers[1].group_name);
     }
     #[test]
-    fn media_inspector_fits_default_window_and_scrolls_at_minimum_height() {
-        for scale in [1., 1.25, 1.5, 2.] {
-            for (window, fits) in [(vec2(1240., 810.), true), (vec2(980., 650.), false)] {
-                let ctx = Context::default();
-                theme(&ctx);
-                let mut studio = Studio::default();
-                studio.selection.insert(0);
-                let mut scene = Scene::default();
-                scene.layers.push(Layer {
-                    kind: 7,
-                    name: "NASA-Black-Hole-2048-square-background-video.mp4".into(),
-                    media_region: 1,
-                    media_zoom: 1.36,
-                    ..Default::default()
-                });
-                // Match the page insets, display controls and Inspector padding.
-                let size = vec2(
-                    ((window.x - 56.) * 0.242).clamp(239., 340.) - 32.,
-                    window.y - 187. - 112. - 32.,
-                );
-                for dy in [0., -3., 0.] {
-                    let mut input = RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                        events: vec![Event::PointerMoved(pos2(60., 100.))],
+    fn inspector_fits_default_window_and_scrolls_at_minimum_height() {
+        for kind in [0, 1, 4, 7] {
+            for scale in [1., 1.25, 1.5, 2.] {
+                for (window, fits) in [(vec2(1240., 810.), true), (vec2(980., 650.), false)] {
+                    let ctx = Context::default();
+                    theme(&ctx);
+                    let mut studio = Studio::default();
+                    studio.selection.insert(0);
+                    let mut scene = Scene::default();
+                    scene.layers.push(Layer {
+                        kind,
+                        name: "NASA-Black-Hole-2048-square-background-video.mp4".into(),
+                        media_region: 1,
+                        media_zoom: 1.36,
                         ..Default::default()
-                    };
-                    input
-                        .viewports
-                        .get_mut(&ViewportId::ROOT)
-                        .unwrap()
-                        .native_pixels_per_point = Some(scale);
-                    if dy != 0. {
-                        input.events.push(Event::MouseWheel {
-                            unit: MouseWheelUnit::Line,
-                            delta: vec2(0., dy),
-                            phase: TouchPhase::Move,
-                            source: MouseWheelSource::Unknown,
-                            modifiers: Modifiers::NONE,
-                        });
-                    }
-                    let mut out = ctx.run_ui(input, |ui| {
-                        CentralPanel::no_frame().show(ui, |ui| {
-                            let scroll =
-                                ScrollArea::vertical()
+                    });
+                    // Match the page insets, display controls and Inspector padding.
+                    let size = vec2(
+                        ((window.x - 56.) * 0.242).clamp(239., 340.) - 32.,
+                        window.y - 187. - 112. - 32.,
+                    );
+                    for dy in [0., -3., 0.] {
+                        let mut input = RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            events: vec![Event::PointerMoved(pos2(60., 100.))],
+                            ..Default::default()
+                        };
+                        input
+                            .viewports
+                            .get_mut(&ViewportId::ROOT)
+                            .unwrap()
+                            .native_pixels_per_point = Some(scale);
+                        if dy != 0. {
+                            input.events.push(Event::MouseWheel {
+                                unit: MouseWheelUnit::Line,
+                                delta: vec2(0., dy),
+                                phase: TouchPhase::Move,
+                                source: MouseWheelSource::Unknown,
+                                modifiers: Modifiers::NONE,
+                            });
+                        }
+                        let mut out = ctx.run_ui(input, |ui| {
+                            CentralPanel::no_frame().show(ui, |ui| {
+                                let scroll = ScrollArea::vertical()
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         studio.inspector(ui, &mut scene);
                                     });
-                            let overflow = scroll.content_size.y - scroll.inner_rect.height();
-                            assert_eq!(overflow <= 0., fits, "scale {scale}, overflow {overflow}");
-                            if fits {
-                                assert_eq!(scroll.state.unclamped_offset().y, 0.);
-                            }
+                                let overflow = scroll.content_size.y - scroll.inner_rect.height();
+                                assert_eq!(
+                                    overflow <= 0.,
+                                    fits,
+                                    "kind {kind}, scale {scale}, overflow {overflow}"
+                                );
+                                if fits {
+                                    assert_eq!(scroll.state.unclamped_offset().y, 0.);
+                                }
+                            });
                         });
-                    });
-                    out.textures_delta.clear();
+                        out.textures_delta.clear();
+                    }
                 }
             }
         }

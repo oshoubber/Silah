@@ -1,5 +1,7 @@
 pub use crate::glass::pane;
+mod picker;
 use eframe::egui::*;
+pub use picker::color;
 pub const BG: Color32 = Color32::from_rgb(4, 9, 14);
 pub const SIDE: Color32 = Color32::from_rgb(13, 21, 30);
 pub const CARD: Color32 = Color32::from_rgb(18, 28, 38);
@@ -17,12 +19,6 @@ pub fn theme(ctx: &Context) {
         fonts
             .font_data
             .insert("system".into(), FontData::from_owned(bytes).into());
-    }
-    // The color editor uses U+1F4CB for its copy action.
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
-        fonts
-            .font_data
-            .insert("symbols".into(), FontData::from_owned(bytes).into());
     }
     for (name, key, bytes) in [
         (
@@ -43,9 +39,6 @@ pub fn theme(ctx: &Context) {
         // Local fallback covers file names outside the embedded Latin subset.
         if fonts.font_data.contains_key("system") {
             list.push("system".into());
-        }
-        if fonts.font_data.contains_key("symbols") {
-            list.push("symbols".into());
         }
         fonts.families.insert(key, list);
     }
@@ -762,48 +755,7 @@ pub fn segmented(ui: &mut Ui, index: &mut u8, names: &[&str], icons: &[usize]) {
         }
     }
 }
-pub fn color(ui: &mut Ui, value: &mut String, alpha: bool) {
-    let mut c = crate::model::rgba(value);
-    ui.horizontal(|ui| {
-        let popup = ui.auto_id_with("popup");
-        let response = if alpha {
-            ui.color_edit_button_srgba_unmultiplied(&mut c)
-        } else {
-            ui.color_edit_button_srgb(c.first_chunk_mut::<3>().unwrap())
-        };
-        // egui 0.38 scales its SV marker to 1/6 of the field. Limit only the
-        // marker painted in this popup, preserving its native input handling.
-        if Popup::is_id_open(ui.ctx(), popup) {
-            ui.ctx().graphics_mut(|graphics| {
-                if let Some(list) = graphics.get_mut(LayerId::new(Order::Foreground, popup)) {
-                    for i in 0..list.next_idx().0 {
-                        list.mutate_shape(layers::ShapeIdx(i), |paint| {
-                            if let Shape::Circle(circle) = &mut paint.shape
-                                && circle.radius > 6.
-                            {
-                                circle.radius = 6.;
-                                circle.stroke.width = 1.5;
-                            }
-                        });
-                    }
-                }
-            });
-        }
-        if response.changed() {
-            let [r, g, b, a] = c;
-            *value = if alpha {
-                format!("#{a:02X}{r:02X}{g:02X}{b:02X}")
-            } else {
-                format!("#{r:02X}{g:02X}{b:02X}")
-            }
-        }
-        ui.add(
-            TextEdit::singleline(value)
-                .desired_width(105.)
-                .char_limit(9),
-        );
-    });
-}
+
 pub fn icon(p: &Painter, center: Pos2, k: usize, c: Color32) {
     let v = |x: f32, y: f32| center + vec2(x, y);
     let st = Stroke::new(1.55, c);
@@ -1043,63 +995,7 @@ pub fn icon(p: &Painter, center: Pos2, k: usize, c: Color32) {
 #[cfg(test)]
 mod feedback_tests {
     use super::*;
-    #[test]
-    fn picker_has_a_clipboard_glyph_and_a_small_marker() {
-        for alpha in [false, true] {
-            let ctx = Context::default();
-            theme(&ctx);
-            let mut value = String::from("#AA2266");
-            let mut render = |press: Option<bool>| {
-                let pos = pos2(10., 12.);
-                let mut events = vec![Event::PointerMoved(pos)];
-                if let Some(pressed) = press {
-                    events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    });
-                }
-                let mut out = ctx.run_ui(
-                    RawInput {
-                        events,
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(580., 620.))),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        CentralPanel::no_frame().show(ui, |ui| {
-                            assert!(
-                                ui.fonts_mut(|f| f.has_glyph(&FontId::proportional(14.), '📋'))
-                            );
-                            color(ui, &mut value, alpha);
-                        });
-                    },
-                );
-                out.textures_delta.clear();
-                out.shapes
-            };
-            render(None);
-            render(Some(true));
-            render(Some(false));
-            let shapes = render(None);
-            assert!(
-                shapes
-                    .iter()
-                    .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()=="📋"))
-            );
-            let radii = shapes
-                .iter()
-                .filter_map(|s| {
-                    if let Shape::Circle(c) = &s.shape {
-                        Some(c.radius)
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(radii, vec![6.]);
-        }
-    }
+
     #[test]
     fn buttons_and_switches_ease_in_and_out() {
         for kind in 0..3 {

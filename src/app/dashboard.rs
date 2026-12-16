@@ -379,6 +379,7 @@ impl App {
                             state: cfg.state.clone(),
                         });
                         cfg.active_profile_id = Some(id);
+                        self.curve_editor = curve::Editor::default();
                         self.profile_edit = false;
                     }
                     if self.renaming
@@ -403,6 +404,7 @@ impl App {
                     if button(ui, "Delete profile").clicked() {
                         cfg.profiles.remove(i);
                         cfg.active_profile_id = None;
+                        self.curve_editor = curve::Editor::default();
                         self.delete = false;
                     } else {
                         ui.label(format!("Delete {}?", cfg.profiles[i].name));

@@ -360,7 +360,7 @@ impl App {
                 segments(ui, &mut s.radiator.mode, &["Motherboard", "Fixed speed", "Temperature curve"]);
                 match s.radiator.mode {
                     1 => slider(ui, "Fan speed", &mut s.radiator.static_duty, 30.0..=100., 1., "%"),
-                    2 => curve_controls(ui, &mut s.radiator, &mut s.curve, &self.data),
+                    2 => self.curve_editor.ui(ui, RAD, &mut s.radiator, &mut s.curve, &self.data),
                     _ => sub(ui, "Use Identify to hear which fans each header runs. Each test lasts five seconds."),
                 }
             });
@@ -494,7 +494,8 @@ impl App {
                 &["Device default", "Fixed speed", "Temperature curve"],
             );
             if f.mode == 2 {
-                curve_controls(ui, &mut f, &mut s.curve, &self.data);
+                self.curve_editor
+                    .ui(ui, id, &mut f, &mut s.curve, &self.data);
             } else {
                 let height = (r.height() - 272.).clamp(126., 242.);
                 fixed_controls(ui, height, item, &mut f, self.logo.as_ref().unwrap().id());
@@ -658,10 +659,7 @@ impl App {
                 }
                 ui.add_space(5.);
                 if matches!(l.effect, 1 | 2) {
-                    ui.horizontal(|ui| {
-                        section(ui, "Color");
-                        color(ui, &mut l.color, false);
-                    });
+                    color(ui, &mut l.color, false);
                 }
                 slider(ui, "Brightness", &mut l.brightness, 0..=100, 1., "%");
                 if l.effect != 1 {
@@ -689,39 +687,6 @@ impl App {
             });
         s.lighting_assignments.insert(id.clone(), l);
     }
-}
-fn curve_controls(ui: &mut Ui, f: &mut Fan, points: &mut Vec<Point>, data: &Snapshot) {
-    ui.horizontal(|ui| {
-        section(ui, "Temperature source");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mut group = split(
-                ui,
-                Rect::from_min_size(ui.max_rect().right_top() - vec2(294., 0.), vec2(294., 39.)),
-                "sensor",
-            );
-            segments(&mut group, &mut f.source, &["Liquid", "CPU", "GPU"]);
-            ui.allocate_space(vec2(294., 39.));
-            ui.colored_label(BLUE, degrees(data.temp(f.source)));
-        });
-    });
-    if data.temp(f.source).is_none() {
-        ui.colored_label(
-            GOLD,
-            "No reading. When active, the fan runs at full speed after three missed readings.",
-        );
-    }
-    curve(ui, points, data.temp(f.source));
-    ui.horizontal_wrapped(|ui| {
-        sub(ui, "Shared curve   ·   Drag points to adjust speed");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if button(ui, "+  Add point").clicked() {
-                insert_point(points);
-            }
-            if button(ui, "Reset").clicked() {
-                *points = balanced();
-            }
-        });
-    });
 }
 fn fixed_controls(ui: &mut Ui, height: f32, item: &Output, f: &mut Fan, logo: TextureId) {
     let b = row(ui, height);
@@ -845,18 +810,6 @@ fn swatch(p: &Painter, r: Rect, n: usize, l: &Light) {
             );
         p.circle_filled(pt, 5.5, color.gamma_multiply(0.10));
         p.circle_filled(pt, 2.2, color);
-    }
-}
-fn insert_point(points: &mut Vec<Point>) {
-    if let Some((i, p)) = points.windows(2).enumerate().max_by(|(_, a), (_, b)| {
-        (a[1].temperature - a[0].temperature).total_cmp(&(b[1].temperature - b[0].temperature))
-    }) && p[1].temperature - p[0].temperature >= 2.
-    {
-        let mid = Point {
-            temperature: ((p[0].temperature + p[1].temperature) * 0.5).round(),
-            duty: ((p[0].duty + p[1].duty) * 0.5).round(),
-        };
-        points.insert(i + 1, mid);
     }
 }
 #[cfg(test)]

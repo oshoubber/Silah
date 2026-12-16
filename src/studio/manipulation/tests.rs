@@ -48,7 +48,11 @@ fn center_guides_use_each_screen_and_the_combined_canvas() {
         }]);
         let start = outline(&app.frame(vec![], Modifiers::NONE)).center();
         app.press(start);
-        let shapes = app.frame(vec![Event::PointerMoved(pos2(x, 270.))], Modifiers::NONE);
+        let shapes = app.frame(
+            vec![Event::PointerMoved(pos2(x - 3., 272.))],
+            Modifiers::NONE,
+        );
+        assert_eq!(outline(&shapes).center(), pos2(x, 270.));
         let has = |a, b| {
             shapes
                 .iter()
@@ -56,6 +60,16 @@ fn center_guides_use_each_screen_and_the_combined_canvas() {
         };
         assert!(has(pos2(x, 0.), pos2(x, 540.)));
         assert!(has(pos2(0., 270.), pos2(1144., 270.)));
+        for step in -2..=6 {
+            let pos = pos2(x + step as f32, 271.);
+            let shapes = app.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+            let expected = if step <= 4 { x } else { pos.x };
+            assert_eq!(outline(&shapes).center(), pos2(expected, 270.));
+        }
+        app.frame(vec![pointer(pos2(x + 6., 271.), false)], Modifiers::NONE);
+        let before = app.scene.layers[0].x;
+        app.arrow(Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(app.scene.layers[0].x, before - 1.);
     }
 }
 
@@ -395,14 +409,14 @@ fn dragging_over_an_ellipse_draws_center_guides_above_it_and_clears_on_release()
             })
             .count()
     };
-    assert_eq!(
-        lines(app.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE)),
-        2
-    );
+    let near = pos + vec2(-2., 3.);
+    let shapes = app.frame(vec![Event::PointerMoved(near)], Modifiers::NONE);
+    assert_eq!(outline(&shapes).center(), pos);
+    assert_eq!(lines(shapes), 2);
     assert_eq!(
         lines(app.frame(
             vec![Event::PointerButton {
-                pos,
+                pos: near,
                 pressed: false,
                 button: PointerButton::Primary,
                 modifiers: Modifiers::NONE

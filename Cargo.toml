@@ -1,6 +1,6 @@
 [package]
 name = "silah"
-version = "0.4.23"
+version = "0.4.24"
 edition = "2024"
 publish = false
 license = "GPL-3.0-only"
