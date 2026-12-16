@@ -54,6 +54,7 @@ pub fn locate<'a>(paths: &'a [String], id: &str) -> Option<&'a str> {
 
 pub struct Usb {
     _file: File,
+    path: String,
     handle: WINUSB_INTERFACE_HANDLE,
     size: usize,
 }
@@ -65,6 +66,9 @@ impl Drop for Usb {
     }
 }
 impl Usb {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
     pub fn open(path: &str, size: usize) -> Option<Self> {
         Self::try_open(path, size).ok()
     }
@@ -81,6 +85,7 @@ impl Usb {
         }
         Ok(Self {
             _file: file,
+            path: path.to_owned(),
             handle,
             size,
         })

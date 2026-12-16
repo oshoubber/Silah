@@ -125,6 +125,7 @@ fn send(dev: &Usb, code: u8, value: u8, bytes: &[u8]) -> io::Result<Vec<u8>> {
     dev.exchange_oled(&packet(code, value, bytes, false, 0)?, code, timeout)
         .map_err(|e| {
             let operation = match code {
+                0x0a => "read the firmware version",
                 0x34 => "switch from the built-in clock",
                 0x67 => "clear the previous overlay",
                 0x0e => "set brightness",

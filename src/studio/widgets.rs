@@ -527,8 +527,11 @@ impl Studio {
         if style == PULSE {
             slider(ui, "History", &mut spec.seconds, 5..=60, 1., " s");
         }
-        control(ui, &mut spec.icons, "Icons");
-        control(ui, &mut spec.labels, "Labels");
+        section(ui, "Sensor label");
+        let mut label = u8::from(spec.icons) | (u8::from(spec.labels) << 1);
+        segments(ui, &mut label, &["None", "Icon", "Text", "Both"]);
+        spec.icons = label & 1 != 0;
+        spec.labels = label & 2 != 0;
         section(ui, "Units");
         segments(ui, &mut spec.units, &["°", "°C", "None"]);
         section(ui, "Value typeface");

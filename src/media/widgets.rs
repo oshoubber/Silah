@@ -191,6 +191,27 @@ impl Run<'_> {
     }
 }
 
+// The outer caps stay fixed when spacing increases. Center the ink between
+// their tips and the divider stars, leaving the frame and grid untouched.
+fn reading_layout(w: &Widget, i: usize) -> (f32, f32, f32) {
+    let (x, y) = w.center(i);
+    if w.style != RELIC {
+        return (x, y, 0.);
+    }
+    let (cols, rows) = w.grid();
+    let row = i / cols;
+    let half = w.pitch() * 0.5;
+    let top = if row == 0 { 26. } else { y - half + 7. };
+    let bottom = if row + 1 == rows {
+        w.size().1 - 26.
+    } else {
+        y + half - 7.
+    };
+    // Ease the icon and value apart as the usable height grows from 70 to 82.
+    let space = ((bottom - top - 70.) / 12.).clamp(0., 1.);
+    (x, (top + bottom) * 0.5, space)
+}
+
 pub(crate) fn widget_image(
     w: &Widget,
     font: &str,
@@ -205,7 +226,7 @@ pub(crate) fn widget_image(
     let mut runs = Vec::with_capacity(w.slots.len() * 2);
     plate(w, &mut svg);
     for (i, slot) in w.slots.iter().enumerate() {
-        let (x, y) = w.center(i);
+        let (x, y, space) = reading_layout(w, i);
         let idx = slot.sensor as usize;
         let value = s.temperatures()[idx];
         let [r, g, b, _] = rgba(&slot.accent);
@@ -230,12 +251,13 @@ pub(crate) fn widget_image(
         let (ix, iy, lx, ly, vx, vy, sz, max_width) = match w.style {
             RELIC => (
                 0.,
-                if w.labels { -26. } else { -19. },
+                if w.labels { -23. - 3. * space } else { -16. },
                 0.,
-                if w.icons { -7. } else { -17. },
+                if w.icons { -3. } else { -17. },
                 0.,
                 match (w.icons, w.labels) {
-                    (true, true) => 17.,
+                    (true, true) => 20. + 2. * space,
+                    (true, false) => 16.,
                     (false, false) => 0.,
                     _ => 12.,
                 },
@@ -274,8 +296,10 @@ pub(crate) fn widget_image(
             ),
         };
         if w.icons {
-            let icon_scale = if w.style == RELIC && !w.labels {
-                1.6
+            let icon_scale = if w.style == RELIC {
+                // Equalize the narrower drop and the shorter graphics card.
+                let scale = if w.labels { 1.25 + 0.19 * space } else { 2.1 };
+                scale * [1., 1.07, 1.1][idx]
             } else {
                 0.86
             };
@@ -347,6 +371,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relic_centers_outer_readings_in_the_available_space() {
+        let mut w = Widget::new(RELIC, 3);
+        w.gap = 36;
+        assert_eq!(reading_layout(&w, 0).1, 70.5);
+        assert_eq!(reading_layout(&w, 1).1, w.center(1).1);
+        assert_eq!(reading_layout(&w, 2).1, w.size().1 - 70.5);
+        w.layout = 1;
+        for i in 0..3 {
+            assert_eq!(reading_layout(&w, i).1, w.center(i).1);
+        }
+    }
+
+    #[test]
+    fn relic_sensor_modes_render_legible_distinct_icons_and_labels() {
+        let mut w = Widget::new(RELIC, 3);
+        w.gap = 36;
+        w.opacity = 51;
+        for slot in &mut w.slots {
+            slot.accent = "#E88080".into();
+        }
+        let data = Snapshot {
+            cpu: Some(65.),
+            liquid: Some(28.),
+            gpu: Some(47.),
+            ..Default::default()
+        };
+        let scale = 2.67;
+        let mut board = RgbaImage::from_pixel(888, 1020, Rgba([34, 20, 31, 255]));
+        for (col, (icons, labels)) in [(true, true), (true, false), (false, true), (false, false)]
+            .into_iter()
+            .enumerate()
+        {
+            w.icons = icons;
+            w.labels = labels;
+            let img = widget_image(&w, "Cambria", &data, scale).unwrap();
+            if icons || labels {
+                imageops::overlay(&mut board, &img, 25 + col as i64 * 296, 24);
+            }
+            for i in 0..3 {
+                let (x, y, _) = reading_layout(&w, i);
+                // Isolate sensor ink by excluding both the frame and value.
+                let has_ink = |dy: i32| {
+                    (-30..=30).any(|dx| {
+                        let [r, g, b, _] = img[(
+                            ((x + dx as f32) * scale) as u32,
+                            ((y + dy as f32) * scale) as u32,
+                        )]
+                            .0;
+                        r > 110 && r > g.saturating_add(35) && r > b
+                    })
+                };
+                let rows = (-36..-12).filter(|&dy| has_ink(dy)).count();
+                if icons {
+                    assert!(rows >= 18, "sensor {i} icon only spans {rows} rows");
+                } else if !labels {
+                    assert_eq!(rows, 0);
+                }
+                if labels {
+                    let middle = if icons { -3 } else { -17 };
+                    assert!((middle - 7..middle + 7).filter(|&dy| has_ink(dy)).count() >= 10);
+                }
+            }
+        }
+        if let Some(path) = std::env::var_os("SILAH_RELIC_PROOF") {
+            board.save(path).unwrap();
+        }
+    }
+
+    #[test]
     fn relic_labels_stay_readable_inside_the_side_diamonds() {
         let mut w = Widget::new(RELIC, 3);
         w.gap = 0;
@@ -359,9 +452,9 @@ mod tests {
                 w.icons = icons;
                 let img = widget_image(&w, "Georgia", &Snapshot::default(), scale).unwrap();
                 for i in 0..3 {
-                    let (cx, cy) = w.center(i);
-                    let top = ((cy - if icons { 17. } else { 29. }) * scale).round() as u32;
-                    let bottom = ((cy + 4.) * scale).round() as u32;
+                    let (cx, cy, _) = reading_layout(&w, i);
+                    let top = ((cy - if icons { 12. } else { 29. }) * scale).round() as u32;
+                    let bottom = ((cy + 6.) * scale).round() as u32;
                     let mut first = bottom;
                     let mut last = top;
                     for y in top..bottom {

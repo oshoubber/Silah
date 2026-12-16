@@ -21,12 +21,15 @@ pub(super) struct Package {
 
 impl Package {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let f = std::fs::File::open(path)?;
-        if !f.metadata()?.is_file() {
+        let file_error = |err: io::Error| error(format!("Couldn’t read the firmware ZIP. {err}"));
+        let f = std::fs::File::open(path).map_err(file_error)?;
+        if !f.metadata().map_err(file_error)?.is_file() {
             return Err(error("Choose the original firmware ZIP."));
         }
         let mut bytes = Vec::new();
-        f.take(LEN as u64 + 1).read_to_end(&mut bytes)?;
+        f.take(LEN as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(file_error)?;
         Self::verify(&bytes)
     }
     fn verify(bytes: &[u8]) -> io::Result<Self> {
@@ -94,6 +97,12 @@ impl Package {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_access_errors_identify_the_zip() {
+        let path = std::env::temp_dir().join(format!("silah-missing-{}.zip", std::process::id()));
+        let err = Package::open(&path).err().unwrap();
+        assert!(err.to_string().contains("firmware ZIP"));
+    }
     #[test]
     fn reject_unknown_zip_before_parsing() {
         assert!(Package::verify(&vec![0; LEN]).is_err());

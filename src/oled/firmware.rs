@@ -69,11 +69,37 @@ fn unique_path(devices: &[String]) -> io::Result<String> {
     }
     Ok(path.clone())
 }
+fn open_screen(path: &str) -> io::Result<Usb> {
+    Usb::try_open(path, 512).map_err(|err| {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            error("Windows denied access to the OLED. Close any other display control app and try again.")
+        } else {
+            error(format!("Couldn’t open the OLED. {err}"))
+        }
+    })
+}
+
+// WinUSB can deny a second open while playback owns the screen. The
+// display worker serializes both operations. Borrow the matching connection
+// for this query without taking it away from the video loop, even on error.
+fn inspect_version<D>(
+    path: &str,
+    active: Option<(&str, &D)>,
+    open: impl FnOnce(&str) -> io::Result<D>,
+    read: impl FnOnce(&D) -> io::Result<u32>,
+) -> io::Result<u32> {
+    match active {
+        Some((current, device)) if current == path => read(device),
+        Some(_) => Err(error("The connected OLED changed. Check the ZIP again.")),
+        None => read(&open(path)?),
+    }
+}
+
 fn connect(expected: &str) -> io::Result<(Usb, u32)> {
     if unique_path(&paths(false))? != expected {
         return Err(error("The connected OLED changed. Check the ZIP again."));
     }
-    let usb = Usb::try_open(expected, 512)?;
+    let usb = open_screen(expected)?;
     let version = wire::read_version(&usb)?;
     Ok((usb, version))
 }
@@ -111,7 +137,12 @@ impl Session {
                     publish(View::Busy("Verifying ZIP and checking the OLED…".into()));
                     let package = Package::open(&file)?;
                     let path = unique_path(&paths(false))?;
-                    let (_, version) = connect(&path)?;
+                    let version = inspect_version(
+                        &path,
+                        dev.as_ref().map(|screen| (screen.path(), screen)),
+                        open_screen,
+                        wire::read_version,
+                    )?;
                     if !compatible(version)? {
                         if self.paused {
                             self.paused = false;
@@ -184,6 +215,48 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn firmware_check_uses_the_active_screen_even_when_a_second_open_would_fail() {
+        let screen = String::from("streaming");
+        let active = Some(("oled-a", &screen));
+        let denied =
+            |_: &str| -> io::Result<String> { panic!("the checker must not open a second handle") };
+        let result = inspect_version("oled-a", active, denied, |device| {
+            assert!(std::ptr::eq(device, &screen));
+            Ok(SOURCE)
+        });
+        assert_eq!(result.unwrap(), SOURCE);
+        let failed = inspect_version("oled-a", active, denied, |_| Err(error("timeout")));
+        assert_eq!(failed.unwrap_err().to_string(), "timeout");
+        assert_eq!(screen, "streaming");
+    }
+    #[test]
+    fn firmware_check_never_queries_a_different_screen() {
+        let changed = inspect_version(
+            "oled-b",
+            Some(("oled-a", &1)),
+            |_| panic!("unexpected open"),
+            |_| panic!("unexpected read"),
+        );
+        assert!(changed.unwrap_err().to_string().contains("changed"));
+    }
+    #[test]
+    fn firmware_check_can_open_an_idle_screen() {
+        let version = inspect_version(
+            "oled-a",
+            None,
+            |path| {
+                assert_eq!(path, "oled-a");
+                Ok(42)
+            },
+            |dev| {
+                assert_eq!(*dev, 42);
+                Ok(TARGET)
+            },
+        );
+        assert_eq!(version.unwrap(), TARGET);
+    }
+
     #[test]
     fn screen_only_no_ambiguous_devices_or_downgrades() {
         let other = r"\\?\usb#vid_0416&pid_8051#foo".to_string();
