@@ -144,6 +144,7 @@ fn open_display() -> io::Result<Usb> {
 // uncertain. Media preparation happens once before opening this session.
 fn start_display<D>(
     brightness: u8,
+    mut connected: Option<D>,
     mut open: impl FnMut() -> io::Result<D>,
     mut command: impl FnMut(&D, u8, u8) -> io::Result<()>,
     mut wait: impl FnMut(Duration) -> bool,
@@ -151,7 +152,9 @@ fn start_display<D>(
     let mut delays = [750, 2500].into_iter();
     loop {
         let attempt = (|| {
-            let mut dev = open()?;
+            // A preset switch already has a live connection. Stop the old
+            // stream once on that handle before setting up the new scene.
+            let mut dev = connected.take().map_or_else(&mut open, Ok)?;
             // A display with no stream may ignore Stop. Like the original app,
             // discard the failed handle before asking it to disable the clock.
             if command(&dev, 0x7b, 0).is_err() {
@@ -189,6 +192,12 @@ struct Preparation {
     worker: Option<thread::JoinHandle<io::Result<std::path::PathBuf>>>,
 }
 impl Preparation {
+    fn finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
+    }
+
     fn finish(&mut self) -> io::Result<std::path::PathBuf> {
         self.worker
             .take()
@@ -210,6 +219,41 @@ struct Playback {
     len: u64,
     building: Option<Preparation>,
 }
+
+// A playable first buffer can arrive many seconds before the full loop.
+// Keep at most one displaced encoder alive so switching back can reuse it.
+#[derive(Default)]
+struct Finishing(Option<(Arc<Scene>, Playback)>);
+impl Finishing {
+    fn keep(&mut self, scene: &Arc<Scene>, playback: Playback) {
+        if playback
+            .building
+            .as_ref()
+            .is_some_and(|job| !job.finished())
+        {
+            self.0 = Some((scene.clone(), playback));
+        }
+    }
+
+    fn resume(&mut self, scene: &Scene) -> io::Result<Option<Playback>> {
+        let Some((previous, playback)) = &self.0 else {
+            return Ok(None);
+        };
+        if playback.building.as_ref().is_none_or(Preparation::finished) {
+            // Completed loops follow the usual disk lookup, which also
+            // validates source metadata. A failed job can be retried there.
+            self.0 = None;
+            return Ok(None);
+        }
+        if previous.as_ref() != scene {
+            return Ok(None);
+        }
+        let (_, mut playback) = self.0.take().unwrap();
+        playback.file.rewind()?;
+        Ok(Some(playback))
+    }
+}
+
 impl Playback {
     fn prepare(
         scene: &Scene,
@@ -270,11 +314,7 @@ impl Playback {
     }
     fn read_block(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, bool)>> {
         let mut pos = self.file.stream_position()?;
-        if self
-            .building
-            .as_ref()
-            .is_some_and(|job| job.worker.as_ref().unwrap().is_finished())
-        {
+        if self.building.as_ref().is_some_and(Preparation::finished) {
             self.building.take().unwrap().finish()?;
             self.len = self.file.metadata()?.len();
         }
@@ -375,6 +415,7 @@ impl Screen {
             let mut dev: Option<Usb> = None;
             let mut queued = None;
             let mut movie: Option<Video> = None;
+            let mut finishing = Finishing::default();
             let mut active = Arc::new(Scene::default());
             let mut previous = vec![];
             let mut next = Instant::now();
@@ -399,31 +440,44 @@ impl Screen {
                 let result = (|| -> io::Result<()> {
                     match action {
                         Some(Action::Scene(scene, mut brightness)) => {
-                            let cached = Playback::prepare(&scene, |percent| {
-                                if stop.load(Ordering::Acquire) {
-                                    return Err(io::Error::other("Stopped"));
-                                }
-                                match rx.try_recv() {
-                                    Ok(Action::Brightness(b @ 1..)) => brightness = b,
-                                    Ok(newer) => {
-                                        queued = Some(newer);
-                                        return Err(io::Error::other("Superseded"));
-                                    }
-                                    Err(TryRecvError::Disconnected) => {
+                            let cached = if active.as_ref() == &scene
+                                && let Some(current) =
+                                    movie.take_if(|m| m.playback.building.is_some())
+                            {
+                                let mut playback = current.playback;
+                                playback.file.rewind()?;
+                                Ok(Some(playback))
+                            } else if let Some(playback) = finishing.resume(&scene)? {
+                                Ok(Some(playback))
+                            } else {
+                                Playback::prepare(&scene, |percent| {
+                                    if stop.load(Ordering::Acquire) {
                                         return Err(io::Error::other("Stopped"));
                                     }
-                                    _ => {}
-                                }
-                                if percent > 0 {
-                                    note(format!("@display-progress:Preparing video   {percent}%"));
-                                }
-                                if let (Some(usb), Some(current)) = (&dev, &mut movie)
-                                    && Instant::now() >= current.deadline
-                                {
-                                    current.step(usb)?;
-                                }
-                                Ok(())
-                            });
+                                    match rx.try_recv() {
+                                        Ok(Action::Brightness(b @ 1..)) => brightness = b,
+                                        Ok(newer) => {
+                                            queued = Some(newer);
+                                            return Err(io::Error::other("Superseded"));
+                                        }
+                                        Err(TryRecvError::Disconnected) => {
+                                            return Err(io::Error::other("Stopped"));
+                                        }
+                                        _ => {}
+                                    }
+                                    if percent > 0 {
+                                        note(format!(
+                                            "@display-progress:Preparing video   {percent}%"
+                                        ));
+                                    }
+                                    if let (Some(usb), Some(current)) = (&dev, &mut movie)
+                                        && Instant::now() >= current.deadline
+                                    {
+                                        current.step(usb)?;
+                                    }
+                                    Ok(())
+                                })
+                            };
                             if queued.is_some() || stop.load(Ordering::Acquire) {
                                 return Ok(());
                             }
@@ -434,15 +488,6 @@ impl Screen {
                                     return Ok(());
                                 }
                             };
-                            if let Some(old) = dev.take()
-                                && movie.take().is_some()
-                            {
-                                let _ = send(&old, 0x7b, 0, &[]);
-                            }
-                            active = Arc::new(Scene::default());
-                            previous.clear();
-                            pending = false;
-                            (refresh_tx, refresh_rx) = mpsc::channel();
                             let v = snapshot.lock().unwrap().clone();
                             let png = cached.is_some();
                             let pixels = if !png || scene.layers.iter().any(Layer::live) {
@@ -453,8 +498,16 @@ impl Screen {
                             if stop.load(Ordering::Acquire) {
                                 return Ok(());
                             }
+                            if let Some(old) = movie.take() {
+                                finishing.keep(&active, old.playback);
+                            }
+                            active = Arc::new(Scene::default());
+                            previous.clear();
+                            pending = false;
+                            (refresh_tx, refresh_rx) = mpsc::channel();
                             let Some(connected) = start_display(
                                 brightness,
+                                dev.take(),
                                 open_display,
                                 |d, code, value| send(d, code, value, &[]).map(drop),
                                 |delay| {
@@ -501,6 +554,7 @@ impl Screen {
                                 None => dev.insert(open_display()?),
                             };
                             if b == 0 {
+                                finishing = Finishing::default();
                                 if movie.take().is_some() {
                                     let _ = send(usb, 0x7b, 0, &[]);
                                 }
@@ -625,12 +679,67 @@ mod tests {
         );
     }
     #[test]
+    fn switching_back_rewinds_a_buffered_loop_without_cancelling_the_encoder() {
+        let path = std::env::temp_dir().join(format!("silah-resume-{}.part", std::process::id()));
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(std::path::PathBuf::new())
+        });
+        let mut first = Playback {
+            file: File::open(&path).unwrap(),
+            len: 0,
+            building: Some(Preparation {
+                cancel: cancel.clone(),
+                worker: Some(worker),
+            }),
+        };
+        let mut buf = [0; 4];
+        assert_eq!(first.read_block(&mut buf).unwrap(), Some((4, false)));
+        let scene = Arc::new(Scene::default());
+        let mut pending = Finishing::default();
+        pending.keep(&scene, first);
+        let mut edited = (*scene).clone();
+        edited.picture.contrast = 10;
+        assert!(pending.resume(&edited).unwrap().is_none());
+        let mut resumed = pending.resume(&scene).unwrap().unwrap();
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert_eq!(resumed.read_block(&mut buf).unwrap(), Some((4, false)));
+        assert_eq!(&buf, b"abcd");
+        tx.send(()).unwrap();
+        drop(resumed);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn switching_presets_uses_one_stop_on_the_existing_connection() {
+        let mut commands = Vec::new();
+        let dev = start_display(
+            80,
+            Some(7),
+            || panic!("unexpected USB reopen"),
+            |&id, cmd, _| {
+                assert_eq!(id, 7);
+                commands.push(cmd);
+                Ok(())
+            },
+            |_| panic!("unexpected retry"),
+        )
+        .unwrap();
+        assert_eq!(dev, Some(7));
+        assert_eq!(commands, [0x7b, 0x34, 0x68, 0x67, 0x67, 0x0e]);
+    }
+
+    #[test]
     fn missing_stop_and_clock_acknowledgements_discard_their_handles() {
-        let mut opens = 0;
+        let mut opens = 1;
         let mut calls = vec![];
         let mut delays = vec![];
         let dev = start_display(
             100,
+            Some(1),
             || {
                 opens += 1;
                 Ok(opens)
@@ -670,6 +779,7 @@ mod tests {
         let mut attempts = 0;
         let error = start_display(
             100,
+            None,
             || Ok(()),
             |_, cmd, _| match cmd {
                 0x7b => Ok(()),
@@ -690,6 +800,7 @@ mod tests {
         let mut opens = 0;
         let result = start_display::<()>(
             80,
+            None,
             || {
                 opens += 1;
                 Err(io::ErrorKind::NotFound.into())
