@@ -45,6 +45,9 @@ impl Status {
             if std::mem::take(&mut self.sending) && self.expires.is_some() {
                 self.flash("Display updated");
             }
+        } else if let Some(retry) = msg.strip_prefix("@display-retry:") {
+            self.sending = false;
+            self.progress = Some(retry.into());
         } else if let Some(error) = msg.strip_prefix("@display-error:") {
             self.sending = false;
             self.progress = None;
@@ -101,6 +104,19 @@ mod tests {
         status.notice("Write failed".into());
         status.notice("@display-ready".into());
         assert_eq!(status.text(&ctx, later), "Write failed");
+    }
+
+    #[test]
+    fn recovery_does_not_block_manual_sends_or_erase_other_errors() {
+        let ctx = Context::default();
+        let mut status = Status::default();
+        status.expect_display();
+        status.notice("@display-retry:OLED reconnecting in 5s".into());
+        assert!(!status.sending());
+        assert_eq!(status.text(&ctx, Instant::now()), "OLED reconnecting in 5s");
+        status.notice("Fan unavailable".into());
+        status.notice("@display-ready".into());
+        assert_eq!(status.text(&ctx, Instant::now()), "Fan unavailable");
     }
 
     #[test]

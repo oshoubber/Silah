@@ -346,7 +346,9 @@ struct Video {
     playback: Playback,
     buf: Vec<u8>,
     tick: u32,
-    waiting: bool,
+    completed_loops: u64,
+    queue_depth: u8,
+    waiting_since: Option<Instant>,
     deadline: Instant,
 }
 impl Video {
@@ -365,12 +367,14 @@ impl Video {
                 .unwrap_or_default()
                 .as_nanos()
                 / 100) as u32,
-            waiting: false,
+            completed_loops: 0,
+            queue_depth: 0,
+            waiting_since: None,
             deadline: Instant::now(),
         })
     }
     fn step(&mut self, dev: &Usb) -> io::Result<()> {
-        let response = if self.waiting {
+        let response = if self.waiting_since.is_some() {
             send(dev, 0x7a, 0, &[])?
         } else {
             let Some((n, end)) = self.playback.read_block(&mut self.buf)? else {
@@ -378,12 +382,103 @@ impl Video {
                 return Ok(());
             };
             let bytes = packet(0x79, 0, &self.buf[..n], end, self.tick)?;
-            dev.exchange_oled(&bytes, 0x79, 5000)
-                .map_err(|e| io::Error::new(e.kind(), format!("OLED video stopped (0x79). {e}")))?
+            let reply = dev.exchange_oled(&bytes, 0x79, 5000).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("OLED video stopped (0x79, {n} bytes, end={end}). {e}"),
+                )
+            })?;
+            if end {
+                self.completed_loops += 1;
+            }
+            reply
         };
-        self.waiting = response.get(8).copied().unwrap_or(0) > 3;
-        self.deadline = Instant::now() + Duration::from_millis(if self.waiting { 50 } else { 30 });
+        let now = Instant::now();
+        self.queue_depth = response.get(8).copied().unwrap_or(0);
+        let delay = video_delay(&mut self.waiting_since, self.queue_depth, now)?;
+        self.deadline = now + delay;
         Ok(())
+    }
+}
+
+fn video_delay(since: &mut Option<Instant>, depth: u8, now: Instant) -> io::Result<Duration> {
+    if depth <= 3 {
+        *since = None;
+        return Ok(Duration::from_millis(30));
+    }
+    if now.duration_since(*since.get_or_insert(now)) >= Duration::from_secs(10) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "OLED playback queue stopped draining",
+        ));
+    }
+    Ok(Duration::from_millis(50))
+}
+
+// A reconnect starts a new stream at its beginning, using the normal movie
+// cache. Never continue mid-block after a failed acknowledgement.
+#[derive(Default)]
+struct Recovery {
+    due: Option<Instant>,
+    failures: usize,
+    connected_at: Option<Instant>,
+}
+impl Recovery {
+    fn schedule(&mut self, now: Instant) -> Duration {
+        if self
+            .connected_at
+            .take()
+            .is_some_and(|start| now.duration_since(start) >= Duration::from_secs(30))
+        {
+            self.failures = 0;
+        }
+        let delay = Duration::from_secs([1, 5, 15, 60][self.failures.min(3)]);
+        self.failures = self.failures.saturating_add(1);
+        self.due = Some(now + delay);
+        delay
+    }
+
+    fn resolve(
+        &mut self,
+        input: Option<Action>,
+        now: Instant,
+        scene: &Scene,
+        brightness: u8,
+    ) -> Option<Action> {
+        match input {
+            Some(Action::Brightness(b @ 1..)) if self.due.is_some() => {
+                self.due = None;
+                Some(Action::Scene(scene.clone(), b))
+            }
+            Some(action) => {
+                *self = Self::default();
+                Some(action)
+            }
+            None if self.due.is_some_and(|at| now >= at) => {
+                self.due = None;
+                Some(Action::Scene(scene.clone(), brightness))
+            }
+            None => None,
+        }
+    }
+}
+
+fn display_log(message: &str) {
+    use std::{fs::OpenOptions, io::Write};
+    let path = home().join("oled.log");
+    let truncate = path.metadata().is_ok_and(|m| m.len() > 64 * 1024);
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .open(path)
+    {
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = writeln!(file, "{time} {} {message}", env!("CARGO_PKG_VERSION"));
     }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -417,6 +512,8 @@ impl Screen {
             let mut movie: Option<Video> = None;
             let mut finishing = Finishing::default();
             let mut active = Arc::new(Scene::default());
+            let mut active_brightness = 0;
+            let mut recovery = Recovery::default();
             let mut previous = vec![];
             let mut next = Instant::now();
             let (mut refresh_tx, mut refresh_rx) = mpsc::channel::<io::Result<Vec<u8>>>();
@@ -426,7 +523,9 @@ impl Screen {
                 let mut wake = movie.as_ref().map_or(Duration::from_secs(30), |m| {
                     m.deadline.saturating_duration_since(now)
                 });
-                if active.layers.iter().any(Layer::live) {
+                if let Some(due) = recovery.due {
+                    wake = wake.min(due.saturating_duration_since(now));
+                } else if active.layers.iter().any(Layer::live) {
                     wake = wake.min(next.saturating_duration_since(now))
                 }
                 if pending {
@@ -437,6 +536,7 @@ impl Screen {
                     Ok(a) => Some(a),
                     Err(_) => None,
                 };
+                let action = recovery.resolve(action, Instant::now(), &active, active_brightness);
                 let result = (|| -> io::Result<()> {
                     match action {
                         Some(Action::Scene(scene, mut brightness)) => {
@@ -491,7 +591,13 @@ impl Screen {
                             let v = snapshot.lock().unwrap().clone();
                             let png = cached.is_some();
                             let pixels = if !png || scene.layers.iter().any(Layer::live) {
-                                Some(media::encode(&scene, &v, png)?)
+                                match media::encode(&scene, &v, png) {
+                                    Ok(frame) => Some(frame),
+                                    Err(err) => {
+                                        note(format!("@display-error:{err}"));
+                                        return Ok(());
+                                    }
+                                }
                             } else {
                                 None
                             };
@@ -501,7 +607,10 @@ impl Screen {
                             if let Some(old) = movie.take() {
                                 finishing.keep(&active, old.playback);
                             }
-                            active = Arc::new(Scene::default());
+                            // Keep the desired layout even if the very first USB
+                            // command fails. A manual switch or Off supersedes it.
+                            active = Arc::new(scene);
+                            active_brightness = brightness;
                             previous.clear();
                             pending = false;
                             (refresh_tx, refresh_rx) = mpsc::channel();
@@ -530,7 +639,7 @@ impl Screen {
                             else {
                                 // A brightness change alone still needs the interrupted scene.
                                 if let Some(Action::Brightness(b @ 1..)) = queued {
-                                    queued = Some(Action::Scene(scene, b));
+                                    queued = Some(Action::Scene((*active).clone(), b));
                                 }
                                 return Ok(());
                             };
@@ -543,25 +652,33 @@ impl Screen {
                             if let Some(bytes) = pixels {
                                 send(usb, if png { 0x66 } else { 0x65 }, 0, &bytes)?;
                             }
-                            previous = labels(&scene, &v);
-                            active = Arc::new(scene);
+                            previous = labels(&active, &v);
+                            recovery.connected_at = Some(Instant::now());
+                            if recovery.failures > 0 {
+                                display_log("OLED stream restored");
+                            }
                             next = Instant::now() + Duration::from_secs(1);
                             note("@display-ready".into());
                         }
                         Some(Action::Brightness(b)) => {
-                            let usb = match dev.as_ref() {
-                                Some(current) => current,
-                                None => dev.insert(open_display()?),
-                            };
                             if b == 0 {
+                                active_brightness = 0;
                                 finishing = Finishing::default();
-                                if movie.take().is_some() {
+                                if movie.take().is_some()
+                                    && let Some(usb) = dev.as_ref()
+                                {
                                     let _ = send(usb, 0x7b, 0, &[]);
                                 }
                                 active = Arc::new(Scene::default());
                                 previous.clear();
                                 pending = false;
+                            } else if active_brightness > 0 {
+                                active_brightness = b;
                             }
+                            let usb = match dev.as_ref() {
+                                Some(current) => current,
+                                None => dev.insert(open_display()?),
+                            };
                             send(usb, 0x0e, b.min(100) / 2, &[])?;
                             note("@display-ready".into());
                         }
@@ -573,11 +690,18 @@ impl Screen {
                     {
                         m.step(usb)?;
                     }
-                    if pending {
+                    // The video receiver is also the destination for the PNG.
+                    // Keep at most one overlay queued until the receiver drains.
+                    if pending && movie.as_ref().is_none_or(|v| v.waiting_since.is_none()) {
                         match refresh_rx.try_recv() {
-                            Ok(buf) => {
+                            Ok(Ok(buf)) => {
                                 pending = false;
-                                send(usb, if movie.is_some() { 0x66 } else { 0x65 }, 0, &buf?)?;
+                                send(usb, if movie.is_some() { 0x66 } else { 0x65 }, 0, &buf)?;
+                            }
+                            Ok(Err(err)) => {
+                                // A local overlay error should leave the video running.
+                                pending = false;
+                                note(format!("@display-error:{err}"));
                             }
                             Err(TryRecvError::Disconnected) => pending = false,
                             _ => {}
@@ -601,12 +725,27 @@ impl Screen {
                     Ok(())
                 })();
                 if let Err(e) = result {
-                    note(format!("@display-error:{e}"));
-                    movie = None;
                     dev = None;
+                    if let Some(old) = movie.take() {
+                        display_log(&format!(
+                            "Interrupted stream: {} completed loops, queue depth {}, {}s since setup · {e}",
+                            old.completed_loops,
+                            old.queue_depth,
+                            recovery.connected_at.map_or(0, |t| t.elapsed().as_secs())
+                        ));
+                        finishing.keep(&active, old.playback);
+                    }
                     pending = false;
-                    active = Arc::new(Scene::default());
                     previous.clear();
+                    if active_brightness > 0 && !stop.load(Ordering::Acquire) {
+                        let delay = recovery.schedule(Instant::now()).as_secs();
+                        display_log(&format!("{e} · retry in {delay}s"));
+                        note(format!(
+                            "@display-retry:OLED reconnecting in {delay}s · {e}"
+                        ));
+                    } else {
+                        note(format!("@display-error:{e}"));
+                    }
                 }
             }
             if let Some(dev) = dev
@@ -629,6 +768,88 @@ fn labels(scene: &Scene, v: &Snapshot) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_video_restarts_the_correct_scene_and_backs_off() {
+        let mut recovery = Recovery::default();
+        let scene = Scene {
+            layers: vec![Layer::new_widget(Widget::default())],
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        for seconds in [1, 5, 15, 60, 60] {
+            let delay = recovery.schedule(now);
+            assert_eq!(delay, Duration::from_secs(seconds));
+            assert!(recovery.resolve(None, now, &scene, 44).is_none());
+            now += delay;
+            assert!(
+                matches!(recovery.resolve(None,now,&scene,44),Some(Action::Scene(s,44)) if s==scene)
+            );
+            assert!(recovery.resolve(None, now, &scene, 44).is_none());
+        }
+        recovery.connected_at = Some(now);
+        assert_eq!(
+            recovery.schedule(now + Duration::from_secs(31)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn brightness_changes_preserve_interrupted_scene_but_off_quit_and_newer_scene_cancel_it() {
+        let mut recovery = Recovery::default();
+        let scene = Scene {
+            layers: vec![Layer::default()],
+            ..Default::default()
+        };
+        let now = Instant::now();
+        recovery.schedule(now);
+        assert!(
+            matches!(recovery.resolve(Some(Action::Brightness(27)),now,&scene,50),Some(Action::Scene(s,27)) if s==scene)
+        );
+        for command in [
+            Action::Brightness(0),
+            Action::Quit,
+            Action::Scene(Scene::default(), 42),
+        ] {
+            recovery.schedule(now);
+            let result = recovery.resolve(Some(command), now, &scene, 50);
+            match result {
+                Some(Action::Brightness(0) | Action::Quit) => {}
+                Some(Action::Scene(s, 42)) => assert!(s.layers.is_empty()),
+                _ => panic!("Lost newer display command"),
+            }
+            assert!(
+                recovery
+                    .resolve(None, now + Duration::from_secs(90), &scene, 50)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_video_queue_must_drain_before_the_deadline() {
+        let mut waiting = None;
+        let now = Instant::now();
+        let sec = Duration::from_secs(1);
+        assert_eq!(
+            video_delay(&mut waiting, 4, now).unwrap(),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            video_delay(&mut waiting, 2, now + 9 * sec).unwrap(),
+            Duration::from_millis(30)
+        );
+        assert!(waiting.is_none());
+        video_delay(&mut waiting, 5, now + 10 * sec).unwrap();
+        video_delay(&mut waiting, 4, now + 19 * sec).unwrap();
+        assert_eq!(
+            video_delay(&mut waiting, 4, now + 20 * sec)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
     #[test]
     fn growing_movie_holds_last_block_until_encoder_finishes_and_wraps_exactly() {
         use std::fs;
