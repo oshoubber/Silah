@@ -541,7 +541,10 @@ impl App {
         self.rename.clear();
         self.status.flash("Changes reverted");
     }
-    fn chrome(&mut self, ui: &mut Ui, r: Rect) {
+    fn chrome(&mut self, parent: &mut Ui, r: Rect) {
+        // A transient status row must never renumber the page's widgets.
+        // egui uses their IDs to keep popups open and track active drags.
+        let ui = &mut parent.new_child(UiBuilder::new().id_salt("chrome").max_rect(r));
         let p = ui.painter().clone();
         let right = r.right();
         p.image(
@@ -985,6 +988,7 @@ impl eframe::App for App {
                         &mut self.cfg.state,
                         &self.data,
                         self.armed || self.demo,
+                        self.status.sending(),
                         &mut error,
                     );
                     if self.studio.layout_edited {
@@ -1044,6 +1048,90 @@ impl eframe::App for App {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+    #[test]
+    fn picture_drag_survives_status_changes_and_leaving_the_popup() {
+        let mut p = Preview::new();
+        p.app.tab = 3;
+        p.ctx.all_styles_mut(|s| s.animation_time = 0.);
+        let mut render = |events, message: &str| {
+            p.app.status = feedback::Status::new(message.into());
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1240., 810.))),
+                events,
+                ..Default::default()
+            };
+            let mut out = p.ctx.run_ui(input, |ui| {
+                CentralPanel::no_frame().show(ui, |ui| {
+                    let r = ui.max_rect();
+                    p.app.chrome(ui, r);
+                    let body = Rect::from_min_max(pos2(28., 141.), r.max - vec2(28., 46.));
+                    let mut page = split(ui, body, p.app.tab);
+                    p.app.studio.ui(
+                        &mut page,
+                        &mut p.app.cfg.state,
+                        &p.app.data,
+                        true,
+                        false,
+                        &mut String::new(),
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            let thumb = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.round_to_pixels == Some(false)
+                        && r.rect.width() <= 22.1
+                        && r.rect.top() > 220. =>
+                {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            });
+            (p.app.cfg.state.display_composition.picture.vibrance, thumb)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let toggle = pos2(893., 169.);
+        render(vec![], "Saved");
+        render(
+            vec![
+                Event::PointerMoved(toggle),
+                button(toggle, true),
+                button(toggle, false),
+            ],
+            "Saved",
+        );
+        render(vec![], "Saved");
+        let start = render(vec![], "Saved").1.expect("vibrance thumb");
+        render(
+            vec![Event::PointerMoved(start), button(start, true)],
+            "Saved",
+        );
+        let drag = |dx| vec![Event::PointerMoved(start + vec2(dx, 0.))];
+        assert!(render(drag(25.), "Saved").0 > 0);
+        assert_eq!(render(drag(190.), "").0, 100);
+        assert_eq!(render(drag(-190.), "Preparing video").0, -100);
+        assert_eq!(render(drag(0.), "").0, 0);
+        let end = start + vec2(190., 0.);
+        render(drag(190.), "");
+        render(vec![button(end, false)], "");
+        let (value, thumb) = render(drag(0.), "");
+        assert_eq!(value, 100);
+        assert!(thumb.is_some());
+        render(
+            vec![
+                Event::PointerMoved(end),
+                button(end, true),
+                button(end, false),
+            ],
+            "",
+        );
+        assert!(render(vec![], "").1.is_none());
+    }
     struct Preview {
         app: App,
         ctx: Context,
@@ -1077,8 +1165,14 @@ mod ui_tests {
                     if app.confirm {
                         app.confirm_control(ui.ctx());
                     } else if tab == 3 {
-                        app.studio
-                            .ui(ui, &mut app.cfg.state, &app.data, true, &mut String::new());
+                        app.studio.ui(
+                            ui,
+                            &mut app.cfg.state,
+                            &app.data,
+                            true,
+                            false,
+                            &mut String::new(),
+                        );
                     } else {
                         app.devices(ui, tab == 2);
                     }

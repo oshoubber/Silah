@@ -598,8 +598,14 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                app.studio
-                    .ui(ui, &mut app.cfg.state, &app.data, true, &mut String::new());
+                app.studio.ui(
+                    ui,
+                    &mut app.cfg.state,
+                    &app.data,
+                    true,
+                    false,
+                    &mut String::new(),
+                );
             },
         );
         out.textures_delta.clear();

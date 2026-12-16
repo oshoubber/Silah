@@ -947,6 +947,7 @@ impl Studio {
         state: &mut State,
         s: &Snapshot,
         armed: bool,
+        sending: bool,
         status: &mut String,
     ) -> (bool, (u8, u8), Rect) {
         let mut send = false;
@@ -1183,9 +1184,7 @@ impl Studio {
         );
         footer.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if armed {
-                send = primary(ui, "Send to display")
-                    .on_hover_text("Save settings and send this composition to the OLED")
-                    .clicked();
+                send = send_button(ui, sending).clicked();
             }
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), 48.),
@@ -1837,6 +1836,7 @@ mod tests {
                         &mut state,
                         &Snapshot::default(),
                         true,
+                        false,
                         &mut String::new(),
                     );
                 });

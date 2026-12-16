@@ -25,12 +25,15 @@ impl Status {
     pub fn error(&mut self, message: impl Into<String>) {
         self.message = message.into();
         self.expires = None;
-        self.progress = None;
-        self.sending = false;
+    }
+
+    pub fn sending(&self) -> bool {
+        self.sending
     }
 
     pub fn expect_display(&mut self) {
         self.sending = true;
+        self.progress = None;
         self.flash("Sending to display…");
     }
 
@@ -39,9 +42,13 @@ impl Status {
             // Normal playback at startup should neither announce itself nor
             // replace a more useful message from another part of the app.
             self.progress = None;
-            if std::mem::take(&mut self.sending) {
+            if std::mem::take(&mut self.sending) && self.expires.is_some() {
                 self.flash("Display updated");
             }
+        } else if let Some(error) = msg.strip_prefix("@display-error:") {
+            self.sending = false;
+            self.progress = None;
+            self.error(error);
         } else if let Some(progress) = msg.strip_prefix("@display-progress:") {
             self.progress = Some(progress.into());
         } else if matches!(
@@ -82,14 +89,35 @@ mod tests {
         status.notice("@display-ready".into());
         assert_eq!(status.text(&ctx, Instant::now()), "Saved Quiet");
         status.expect_display();
+        assert!(status.sending());
         status.notice("@display-progress:Preparing video   50%".into());
+        assert!(status.sending());
         assert_eq!(status.text(&ctx, Instant::now()), "Preparing video   50%");
         status.notice("@display-ready".into());
+        assert!(!status.sending());
         assert_eq!(status.text(&ctx, Instant::now()), "Display updated");
         let later = Instant::now() + Duration::from_secs(6);
         assert_eq!(status.text(&ctx, later), "");
         status.notice("Write failed".into());
         status.notice("@display-ready".into());
         assert_eq!(status.text(&ctx, later), "Write failed");
+    }
+
+    #[test]
+    fn only_display_results_end_a_send() {
+        let ctx = Context::default();
+        let mut status = Status::default();
+        status.expect_display();
+        status.notice("Fan unavailable".into());
+        assert!(status.sending());
+        status.notice("@display-ready".into());
+        assert!(!status.sending());
+        assert_eq!(status.text(&ctx, Instant::now()), "Fan unavailable");
+        status.expect_display();
+        status.notice("@display-progress:Reconnecting…".into());
+        assert!(status.sending());
+        status.notice("@display-error:No OLED".into());
+        assert!(!status.sending());
+        assert_eq!(status.text(&ctx, Instant::now()), "No OLED");
     }
 }

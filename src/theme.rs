@@ -170,6 +170,40 @@ pub fn enabled_button(ui: &mut Ui, name: &str, enabled: bool) -> Response {
 pub fn primary(ui: &mut Ui, name: &str) -> Response {
     action(ui, name, true, true)
 }
+pub fn send_button(ui: &mut Ui, sending: bool) -> Response {
+    const NAME: &str = "Send to display";
+    // Keep the footer and the canvas hint in place throughout the transfer.
+    let backing = ui.painter().add(Shape::Noop);
+    let font = bold(14.);
+    let label = ui.painter().layout_no_wrap(NAME.into(), font.clone(), BLUE);
+    let width = label.size().x + 2. * ui.spacing().button_padding.x;
+    let response = ui.add_enabled(
+        !sending,
+        Button::new("")
+            .min_size(vec2(width.max(104.), 35.))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE),
+    );
+    action_surface(ui, &response, NAME, true, backing);
+    let center = response.rect.center();
+    if !sending {
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, response.enabled(), NAME));
+        ui.painter()
+            .galley(center - label.size() * 0.5, label, BLUE);
+        return response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Save settings and send this composition to the OLED");
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, false, "Loading"));
+    let text = ui.painter().layout_no_wrap("Loading".into(), font, BLUE);
+    let start = center - vec2((text.size().x + 26.) * 0.5, text.size().y * 0.5);
+    let spinner = pos2(start.x + text.size().x + 17., center.y);
+    ui.painter().galley(start, text, BLUE);
+    Spinner::new()
+        .color(BLUE)
+        .paint_at(ui, Rect::from_center_size(spinner, Vec2::splat(18.)));
+    response
+}
 pub fn apply_button(ui: &mut Ui, enabled: bool) -> Response {
     labeled_action(ui, enabled, "Apply", |p, at, color| {
         p.add(Shape::line(
@@ -534,6 +568,75 @@ pub fn slider_with_action<T: emath::Numeric>(
     }
     if over || held {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+}
+#[test]
+fn loading_replaces_send_in_place_and_prevents_repeat_clicks() {
+    for scale in [1., 1.25, 2.] {
+        let ctx = Context::default();
+        theme(&ctx);
+        ctx.set_pixels_per_point(scale);
+        ctx.run_ui(RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let render = |sending: bool, time: f64, click: Option<Pos2>| {
+            let mut raw = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(330., 49.))),
+                ..Default::default()
+            };
+            if let Some(pos) = click {
+                raw.events.push(Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    raw.events.push(Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+            let mut rect = Rect::NOTHING;
+            let mut clicked = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = send_button(ui, sending);
+                    rect = r.rect;
+                    clicked = r.clicked();
+                });
+            });
+            out.textures_delta.clear();
+            let mut arc = None;
+            let mut labels = vec![];
+            for s in &out.shapes {
+                match &s.shape {
+                    Shape::Text(t) if !t.galley.text().is_empty() => labels.push(t.galley.text()),
+                    Shape::Path(p) => {
+                        assert!(p.points.iter().all(|pt| rect.shrink(1.).contains(*pt)));
+                        arc = Some(p.points[0]);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                labels,
+                [if sending {
+                    "Loading"
+                } else {
+                    "Send to display"
+                }]
+            );
+            assert_eq!(arc.is_some(), sending);
+            (rect, clicked, arc)
+        };
+        let (idle, _, _) = render(false, 0., None);
+        assert!(render(false, 0.1, Some(idle.center())).1);
+        let (busy, _, first) = render(true, 0.2, None);
+        let (_, clicked, second) = render(true, 0.3, Some(idle.center()));
+        assert!(!clicked);
+        assert_ne!(first, second);
+        assert_eq!(idle, busy);
+        assert_eq!(render(false, 0.4, None).0, idle);
     }
 }
 #[test]

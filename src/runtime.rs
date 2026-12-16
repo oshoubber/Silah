@@ -48,6 +48,7 @@ pub struct Update {
     pub view: crate::updater::View,
     pub data: Snapshot,
     notice: Option<String>,
+    display_notice: Option<String>,
 }
 
 fn send(to: &mut impl Write, obj: &impl Serialize) -> io::Result<()> {
@@ -71,6 +72,9 @@ pub fn subscribe(ctx: Context, notices: Sender<String>) -> Receiver<Update> {
             let Ok(mut u) = serde_json::from_str::<Update>(&line) else {
                 break;
             };
+            if let Some(s) = u.display_notice.take() {
+                let _ = notices.send(s);
+            }
             if let Some(s) = u.notice.take() {
                 let _ = notices.send(s);
             }
@@ -101,6 +105,8 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
     };
     let mut armed = !blocked && reason.is_empty() && !demo;
     let slot = Latest::default();
+    // A fan or service notice must not overwrite completion of an OLED send.
+    let display_slot = Latest::default();
     let (wake, rx) = sync_channel(1);
     let mut screen = None;
     let controller = (!demo).then(|| {
@@ -118,7 +124,7 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
     if let Some(ctrl) = &controller
         && !blocked
     {
-        screen = Some(Screen::new(ctrl.snap.clone(), notice(&slot, &wake)));
+        screen = Some(Screen::new(ctrl.snap.clone(), notice(&display_slot, &wake)));
         if armed {
             if cfg.disable_l_connect_on_startup
                 && !std::env::args()
@@ -186,6 +192,7 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
                 .unwrap_or_default();
             let views = updater.view.clone();
             let slot = slot.clone();
+            let display_slot = display_slot.clone();
             let rx = receiver.clone();
             let done = stop.clone();
             thread::spawn(move || {
@@ -196,8 +203,18 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
                     }
                     let data = snap.lock().unwrap().clone();
                     let notice = slot.lock().unwrap().take();
+                    let display_notice = display_slot.lock().unwrap().take();
                     let view = views.lock().unwrap().clone();
-                    if send(&mut input, &Update { data, notice, view }).is_err()
+                    if send(
+                        &mut input,
+                        &Update {
+                            data,
+                            notice,
+                            display_notice,
+                            view,
+                        },
+                    )
+                    .is_err()
                         || rx.recv().is_err()
                     {
                         break;
@@ -247,8 +264,10 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
                     }
                 }
                 Request::Display(a) if armed && !matches!(a, Action::Quit) => {
-                    if let Some(o) = &screen {
-                        let _ = o.tx.send(a);
+                    if !screen.as_ref().is_some_and(|o| o.tx.send(a).is_ok()) {
+                        notice(&display_slot, &wake)(
+                            "@display-error:Display worker unavailable".into(),
+                        );
                     }
                 }
                 _ => {}

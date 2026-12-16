@@ -430,7 +430,7 @@ impl Screen {
                             let cached = match cached {
                                 Ok(value) => value,
                                 Err(e) => {
-                                    note(e.to_string());
+                                    note(format!("@display-error:{e}"));
                                     return Ok(());
                                 }
                             };
@@ -547,7 +547,7 @@ impl Screen {
                     Ok(())
                 })();
                 if let Err(e) = result {
-                    note(e.to_string());
+                    note(format!("@display-error:{e}"));
                     movie = None;
                     dev = None;
                     pending = false;
