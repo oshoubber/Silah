@@ -51,30 +51,23 @@ fn copy_name(cfg: &Settings) -> String {
 
 impl App {
     pub(super) fn queue_layout(&mut self) {
-        if self.studio.picture_edited
-            && let Some(i) = self.cfg.selected_preset()
-        {
-            self.cfg.display_presets[i].scene.picture = self.cfg.state.display_composition.picture;
-        }
         let state = &self.cfg.state;
         let saved = &self.saved.state;
         let dirty = (self.armed || self.demo)
             && !self.data.blocked
             && (state.display_composition != saved.display_composition
-                || state.display_preset_id != saved.display_preset_id
-                || self.cfg.display_presets != self.saved.display_presets);
+                || state.display_preset_id != saved.display_preset_id);
         self.layout_due = dirty.then(|| Instant::now() + Duration::from_millis(300));
     }
 
-    // The host restores the top-level layout on sign-in. Keep named profile
-    // snapshots and unrelated hardware edits completely out of autosave.
+    // Restore the canvas on sign-in without overwriting a named preset or
+    // profile. Picture controls are part of the draft just like layer edits.
     pub(super) fn flush_layout(&mut self) {
         if self.layout_due.take().is_none() || self.data.blocked || !(self.armed || self.demo) {
             return;
         }
         let mut stored = self.saved.clone();
         stored.state.copy_layout(&self.cfg.state);
-        stored.display_presets.clone_from(&self.cfg.display_presets);
         if !self.demo
             && let Err(error) = save(&self.dir, &stored)
         {
@@ -493,6 +486,52 @@ mod tests {
     }
 
     #[test]
+    fn changing_only_vibrance_on_a_duplicate_waits_for_preset_save() {
+        let mut app = App::new(true, None);
+        app.cfg.state.display_composition.picture = Picture {
+            vibrance: 50,
+            contrast: 24,
+            blend: true,
+        };
+        app.cfg.create_preset("Evening".into());
+        app.save_changes(&Context::default());
+        let original = app.saved.display_presets[0].clone();
+        let profiles = app.saved.profiles.clone();
+        app.presets.name = copy_name(&app.cfg);
+        assert!(app.finish_preset_edit(Edit::Duplicate));
+        let dir =
+            std::env::temp_dir().join(format!("silah-duplicate-picture-{}", std::process::id()));
+        app.dir = dir.clone();
+        app.armed = true;
+        app.demo = false;
+        app.cfg.state.display_composition.picture.vibrance = 0;
+        app.queue_layout();
+        app.flush_layout();
+        let (draft, error) = load(&dir);
+        assert!(error.is_empty());
+        assert!(draft.preset_changed());
+        assert_eq!(draft.selected_preset(), Some(1));
+        assert_eq!(
+            draft.display_presets[1].scene.picture,
+            original.scene.picture
+        );
+        app.save_preset();
+        let (mut saved, error) = load(&dir);
+        assert!(error.is_empty());
+        assert!(!saved.preset_changed());
+        assert_eq!(saved.profiles, profiles);
+        assert_eq!(saved.display_presets[0], original);
+        saved.select_preset(0);
+        assert_eq!(saved.state.display_composition.picture.vibrance, 50);
+        saved.select_preset(1);
+        assert_eq!(saved.state.display_composition.picture.vibrance, 0);
+        assert_eq!(saved.state.display_composition.picture.contrast, 24);
+        std::fs::remove_file(dir.join("rust.json")).unwrap();
+        std::fs::remove_file(dir.join("rust.bak")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn duplicate_includes_edits_but_has_an_independent_identity_and_history() {
         let mut app = App::new(true, None);
         app.cfg.create_preset("Black Holes".into());
@@ -687,7 +726,6 @@ mod tests {
             media_path: Some("night.png".into()),
             ..Default::default()
         });
-        app.studio.picture_edited = true;
         app.queue_layout();
         assert!(app.layout_due.is_some());
         app.flush_layout();
@@ -706,7 +744,11 @@ mod tests {
             stored.display_presets[0].scene.layers,
             original.scene.layers
         );
-        assert_eq!(stored.display_presets[0].scene.picture.vibrance, 27);
+        assert_eq!(
+            stored.display_presets[0].scene.picture,
+            original.scene.picture
+        );
+        assert!(stored.preset_changed());
         app.demo = true;
         app.cfg = stored;
         app.switch_profile(&ctx, 0);

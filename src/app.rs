@@ -1049,6 +1049,82 @@ impl eframe::App for App {
 mod ui_tests {
     use super::*;
     #[test]
+    fn picture_edits_can_be_saved_independently_after_canvas_autosave() {
+        for (vibrance, contrast) in [(36, 0), (0, -22)] {
+            let mut p = Preview::new();
+            p.app.tab = 3;
+            p.app.cfg.create_preset("Evening".into());
+            p.app.save_changes(&p.ctx);
+            let profile = p.app.active_index().unwrap();
+            let picture = Picture {
+                vibrance,
+                contrast,
+                ..Default::default()
+            };
+            p.app.cfg.state.display_composition.picture = picture;
+            p.app.queue_layout();
+            p.app.flush_layout();
+            assert_eq!(p.app.saved.state.display_composition.picture, picture);
+            assert_ne!(
+                p.app.saved.profiles[profile]
+                    .state
+                    .display_composition
+                    .picture,
+                picture
+            );
+            assert!(p.app.cfg.preset_changed());
+            let frame = |p: &mut Preview, click: Option<Pos2>| {
+                let mut raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980., 650.))),
+                    ..Default::default()
+                };
+                if let Some(pos) = click {
+                    raw.events.push(Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        raw.events.push(Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                p.ctx
+                    .run_ui(raw, |ui| {
+                        CentralPanel::no_frame().show(ui, |ui| {
+                            p.app.chrome(ui, ui.max_rect());
+                            let rect = Rect::from_min_size(pos2(180., 155.), vec2(246., 68.));
+                            p.app.preset_picker(&mut split(ui, rect, "display-preset"));
+                        });
+                    })
+                    .textures_delta
+                    .clear();
+            };
+            frame(&mut p, None);
+            frame(&mut p, Some(pos2(405., 211.)));
+            assert_eq!(p.app.saved.display_presets[0].scene.picture, picture);
+            assert_ne!(
+                p.app.saved.profiles[profile]
+                    .state
+                    .display_composition
+                    .picture,
+                picture
+            );
+            frame(&mut p, Some(pos2(887., 107.)));
+            assert_eq!(
+                p.app.saved.profiles[profile]
+                    .state
+                    .display_composition
+                    .picture,
+                picture
+            );
+            p.app.cfg.state.display_composition.picture = Picture::default();
+            p.app.switch_profile(&p.ctx, profile);
+            assert_eq!(p.app.cfg.state.display_composition.picture, picture);
+        }
+    }
+
+    #[test]
     fn picture_drag_survives_status_changes_and_leaving_the_popup() {
         let mut p = Preview::new();
         p.app.tab = 3;

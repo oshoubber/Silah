@@ -36,7 +36,6 @@ type Import = Receiver<Result<(PathBuf, PathBuf), String>>;
 pub struct Studio {
     pub jog: (u8, u8),
     pub layout_edited: bool,
-    pub picture_edited: bool,
     selection: BTreeSet<usize>,
     stack_focus: bool,
     resize: Option<Resize>,
@@ -1052,18 +1051,12 @@ impl Studio {
             undo |= ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
             redo |= ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Y));
         }
-        self.picture_edited = false;
-        let local_undo = !self.undo.is_empty();
         if undo && let Some(prev) = self.undo.pop_back().or_else(|| state.custom_display.take()) {
-            // Recovering an entire previous canvas must not overwrite the
-            // selected preset's color settings as a side effect.
-            self.picture_edited = local_undo && prev.picture != scene.picture;
             self.last_zoom = None;
             self.redo.push(std::mem::replace(scene, prev));
             self.selection.clear();
         }
         if redo && let Some(next) = self.redo.pop() {
-            self.picture_edited = next.picture != scene.picture && next.layers == scene.layers;
             self.last_zoom = None;
             self.undo.push_back(std::mem::replace(scene, next));
             self.selection.clear();
@@ -1222,7 +1215,6 @@ impl Studio {
         crate::glass::scroll_edges(&inspector, inspector_panel, &props);
         let dragging = ui.input(|i| i.pointer.any_down());
         let edited = before != *scene;
-        self.picture_edited |= before.picture != scene.picture;
         self.layout_edited = edited || undo || redo;
         if edited {
             // One continuous turn of the wheel should take one Undo.
