@@ -1,3 +1,4 @@
+pub(crate) mod library;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -686,6 +687,9 @@ pub fn load(dir: &Path) -> (Settings, String) {
                 preset.scene.normalize();
             }
             cfg.normalize_presets();
+            // Never disarm cooling because an older layout's media is offline.
+            // Keep unresolved paths for a retry and report copy failures on save.
+            let _ = library::protect(dir, &mut cfg);
             return (cfg, note.into());
         }
     }
@@ -695,10 +699,12 @@ pub fn load(dir: &Path) -> (Settings, String) {
     )
 }
 pub fn save(dir: &Path, cfg: &Settings) -> io::Result<()> {
+    let mut stored = cfg.clone();
+    library::protect(dir, &mut stored)?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join("rust.tmp");
     let dest = dir.join("rust.json");
-    fs::write(&tmp, serde_json::to_vec_pretty(cfg)?)?;
+    fs::write(&tmp, serde_json::to_vec_pretty(&stored)?)?;
     if fs::read(&dest)
         .ok()
         .is_some_and(|v| serde_json::from_slice::<Settings>(&v).is_ok())

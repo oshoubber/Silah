@@ -30,6 +30,7 @@ fn move_layers(
 }
 
 type Preview = Receiver<(Layer, Result<ColorImage, String>)>;
+type Import = Receiver<Result<(PathBuf, PathBuf), String>>;
 #[derive(Default)]
 pub struct Studio {
     pub jog: (u8, u8),
@@ -47,6 +48,8 @@ pub struct Studio {
     textures: BTreeMap<String, Option<TextureHandle>>,
     players: BTreeMap<String, playback::Player>,
     pending: Option<Preview>,
+    imports: VecDeque<PathBuf>,
+    importing: Option<Import>,
     typeface: typeface::Picker,
     labels: BTreeMap<usize, typeface::Preview>,
 }
@@ -385,14 +388,57 @@ impl Studio {
             self.selection = BTreeSet::from([i]);
         }
     }
-    fn add(&mut self, scene: &mut Scene, kind: u8, file: Option<PathBuf>) {
+    // Copy off the paint thread. Only completed imports enter the scene,
+    // autosave and undo history. Studio::reset drops the old scene's queue.
+    fn poll_imports(&mut self, ctx: &Context, scene: &mut Scene, status: &mut String) {
+        if let Some(rx) = &self.importing {
+            match rx.try_recv() {
+                Ok(Ok((source, stored))) => {
+                    let svg = stored
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+                    self.add(scene, if svg { 6 } else { 7 }, Some((source, stored)));
+                }
+                Ok(Err(e)) => *status = e,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => *status = "Media import stopped. Try adding the file again.".into(),
+            }
+            self.importing = None;
+        }
+        if let Some(path) = self.imports.pop_front() {
+            let (tx, rx) = channel();
+            self.importing = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = library::import(&home(), &path)
+                    .map_err(|e| format!("Could not copy {} into Silah. {e}", path.display()))
+                    .map(|stored| (path, stored));
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        }
+    }
+    #[cfg(test)]
+    fn finished_import(
+        &mut self,
+        scene: &mut Scene,
+        result: Result<(PathBuf, PathBuf), String>,
+    ) -> String {
+        let (tx, rx) = channel();
+        self.importing = Some(rx);
+        tx.send(result).unwrap();
+        let mut status = String::new();
+        self.poll_imports(&Context::default(), scene, &mut status);
+        status
+    }
+    fn add(&mut self, scene: &mut Scene, kind: u8, file: Option<(PathBuf, PathBuf)>) {
         let mut layer = Layer {
             kind,
             name: KINDS[kind as usize].into(),
             ..Default::default()
         };
-        if let Some(f) = file {
-            layer.name = f
+        if let Some((source, f)) = file {
+            layer.name = source
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
@@ -1008,32 +1054,27 @@ impl Studio {
         if let Some(kind) = layer_menu(&mut layers) {
             if matches!(kind, 6 | 7) {
                 if let Some(path) = platform::browse() {
-                    let svg = path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-                    self.add(scene, if svg { 6 } else { 7 }, Some(path));
+                    self.imports.push_back(path);
                 }
             } else {
                 self.add(scene, kind, None);
             }
         }
-        for f in ui.input(|i| i.raw.dropped_files.clone()) {
-            {
-                let f = f.path().to_owned();
-                self.add(
-                    scene,
-                    if f.extension().is_some_and(|x| x.eq_ignore_ascii_case("svg")) {
-                        6
-                    } else {
-                        7
-                    },
-                    Some(f),
-                );
-            }
-        }
+        ui.input(|i| {
+            self.imports
+                .extend(i.raw.dropped_files.iter().map(|f| f.path().to_owned()))
+        });
+        self.poll_imports(ui.ctx(), scene, status);
         self.animate(ui.ctx(), scene, status);
         self.thumbnails(ui.ctx(), scene, status);
-        sub(&mut layers, "Drag to reorder   ·   Ctrl to select");
+        sub(
+            &mut layers,
+            if self.importing.is_some() {
+                "Copying media…"
+            } else {
+                "Drag to reorder   ·   Ctrl to select"
+            },
+        );
         let list = layers.available_rect_before_wrap();
         let mut stack = split(&mut layers, list.with_max_y(list.bottom() - 48.), "stack");
         let slots = self.stack(&mut stack, scene, layer_panel);
@@ -1181,6 +1222,31 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn imported_layer_keeps_original_name_and_uses_only_the_library_path() {
+        let mut studio = Studio::default();
+        let mut scene = Scene::default();
+        assert_eq!(
+            studio.finished_import(&mut scene, Err("No space".into())),
+            "No space"
+        );
+        assert!(scene.layers.is_empty());
+        for (name, path, kind) in [
+            ("Star field.mp4", "Media/abc.mp4", 7),
+            ("Star field.svg", "Media/def.svg", 6),
+        ] {
+            assert!(
+                studio
+                    .finished_import(&mut scene, Ok((name.into(), path.into())))
+                    .is_empty()
+            );
+            let layer = &scene.layers[0];
+            assert_eq!(layer.name, "Star field");
+            assert_eq!(layer.kind, kind);
+            assert_eq!(layer.path(), Some(path));
+        }
+    }
+
     #[test]
     fn layer_picker_stays_inside_the_column_and_selects_from_the_last_row() {
         for (size, width) in [(vec2(980., 650.), 184.), (vec2(1240., 810.), 224.)] {

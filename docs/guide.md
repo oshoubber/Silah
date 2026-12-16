@@ -74,7 +74,7 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 
 - Open **Display preset** beside Brightness. **Create new** starts blank. **Duplicate** copies the current canvas, including edits, under a new name.
 - Deleting the selected preset restores the last preset you used in this profile that still exists. If none remains in your history, the canvas keeps its layout. Other profiles keep their saved layouts.
-- The floppy disk beside the picker saves the current preset. With no preset selected, it lets you name the current canvas. **Save profile** remembers the selected preset, layout, brightness and other settings for this profile. Use **Undo** to recover edits after switching. Keep linked media files in place.
+- The floppy disk beside the picker saves the current preset. With no preset selected, it lets you name the current canvas. **Save profile** remembers the selected preset, layout, brightness and other settings for this profile. Use **Undo** to recover edits after switching.
 - Drop media onto the canvas or choose **Add layer**. Drag layers to move them. Clock, CPU, GPU and liquid temperature boxes fit their readings automatically. Drag anywhere in a box to move it and change its font size in the Inspector. Drag rows in **Layers** to change the stacking order.
 - Select a temperature layer and choose **CPU**, **GPU** or **Liquid** under **Temperature sensor** in the Inspector. Changing a copied reading updates its default layer name and preserves custom names.
 - Click the **Color** swatch to choose a hue and shade. Drag the **Opacity** percentage to adjust it, or click it and type a value from 0% (transparent) to 100% (opaque).
@@ -112,4 +112,6 @@ Closing the editor after taking control leaves Silah running in the tray. Click 
 
 Silah saves settings in `%LOCALAPPDATA%\Silah\rust.json` and keeps a backup in `rust.bak`. It can import the previous app’s `settings.json` or `settings.json.bak` without changing them.
 
-Keep original media files in place. Profiles store their paths. Silah reuses compatible caches from older versions. You can clear `%LOCALAPPDATA%\Silah\rust-cache` while the app is closed. Moving the executable alone leaves settings, media and the optional sensor on the original PC.
+Silah copies imported videos, GIFs, images and SVGs into `%LOCALAPPDATA%\Silah\Media` without re-encoding them. Identical files of the same type share one copy. Wait for **Copying media…** to finish and save the preset or profile before removing the original. Silah also copies accessible media from older layouts when it opens them. If an old file is missing, restore it or add it again before saving.
+
+Keep the **Media** folder with your settings when backing up Silah. You can clear `%LOCALAPPDATA%\Silah\rust-cache` while the app is closed. Removing a layer leaves the library copy available for other profiles, presets and backups.
