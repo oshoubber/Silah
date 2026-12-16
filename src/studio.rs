@@ -2,6 +2,7 @@ use crate::model::Scene;
 use crate::{media, model::*, platform, theme::*};
 use eframe::egui::*;
 mod manipulation;
+mod picture;
 mod playback;
 use manipulation::Resize;
 mod stack;
@@ -34,6 +35,8 @@ type Import = Receiver<Result<(PathBuf, PathBuf), String>>;
 #[derive(Default)]
 pub struct Studio {
     pub jog: (u8, u8),
+    pub layout_edited: bool,
+    pub picture_edited: bool,
     selection: BTreeSet<usize>,
     stack_focus: bool,
     resize: Option<Resize>,
@@ -707,6 +710,7 @@ impl Studio {
                 }
             }
         }
+        let pair = scene.split_background().filter(|_| scene.picture.blend);
         for (i, l) in scene.layers.iter().enumerate().rev() {
             let b = bounds(self, i, l);
             let [red, g, blue, a] = crate::model::rgba(&l.color);
@@ -721,7 +725,25 @@ impl Studio {
                 6 | 7 => {
                     if let Some(Some(tex)) = self.textures.get(&key(l)) {
                         let (dst, uv) = media_rect(l, tex.resolution_vec2(), b);
-                        p.image(tex.id(), dst, uv, Color32::WHITE);
+                        if l.kind == 7 {
+                            let peer = pair.and_then(|[front, curve]| {
+                                let other = if l.media_region == 1 { curve } else { front };
+                                let texture = self.textures.get(&key(other))?.as_ref()?;
+                                Some((
+                                    texture.id(),
+                                    media_uv(other, texture.resolution_vec2()),
+                                    l.media_region == 1,
+                                ))
+                            });
+                            let (dst, uv) = if peer.is_some() {
+                                (b, media_uv(l, tex.resolution_vec2()))
+                            } else {
+                                (dst, uv)
+                            };
+                            crate::glass::paint_media(&p, tex.id(), dst, uv, scene.picture, peer);
+                        } else {
+                            p.image(tex.id(), dst, uv, Color32::WHITE);
+                        }
                     } else {
                         p.rect_filled(b, 2, FIELD);
                         p.text(b.center(), Align2::CENTER_CENTER, &l.name, bold(14.), DIM);
@@ -736,7 +758,9 @@ impl Studio {
                 }
             }
         }
-        p.vline(x, r.y_range(), (1., Color32::from_white_alpha(74)));
+        if pair.is_none() {
+            p.vline(x, r.y_range(), (1., Color32::from_white_alpha(74)));
+        }
         if moving && let Some(moving) = moving_bounds(self, scene) {
             targets(moving.center()).paint(&p, r, x, moving);
         }
@@ -956,14 +980,6 @@ impl Studio {
             "brightness",
         );
         light.spacing_mut().interact_size.y = 20.;
-        slider(
-            &mut light,
-            "Brightness",
-            &mut state.screen_brightness,
-            0..=100,
-            1.,
-            "%",
-        );
         let mut position = split(ui, position_rect, "position");
         section(&mut position, "Screen position");
         position.horizontal(|ui| {
@@ -1030,16 +1046,23 @@ impl Studio {
                 .clicked();
             });
         });
-        if !ui.ctx().memory(|m| m.focused().is_some()) {
+        let shortcuts = ui.memory(|m| m.focused().is_none() && m.allows_interaction(ui.layer_id()));
+        if shortcuts {
             undo |= ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
             redo |= ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Y));
         }
+        self.picture_edited = false;
+        let local_undo = !self.undo.is_empty();
         if undo && let Some(prev) = self.undo.pop_back().or_else(|| state.custom_display.take()) {
+            // Recovering an entire previous canvas must not overwrite the
+            // selected preset's color settings as a side effect.
+            self.picture_edited = local_undo && prev.picture != scene.picture;
             self.last_zoom = None;
             self.redo.push(std::mem::replace(scene, prev));
             self.selection.clear();
         }
         if redo && let Some(next) = self.redo.pop() {
+            self.picture_edited = next.picture != scene.picture && next.layers == scene.layers;
             self.last_zoom = None;
             self.undo.push_back(std::mem::replace(scene, next));
             self.selection.clear();
@@ -1051,6 +1074,13 @@ impl Studio {
             .take()
             .filter(|prev| prev == scene)
             .unwrap_or_else(|| scene.clone());
+        let split_background = scene.split_background().is_some();
+        picture::controls(
+            &mut light,
+            &mut state.screen_brightness,
+            &mut scene.picture,
+            split_background,
+        );
         if let Some(kind) = layer_menu(&mut layers) {
             if matches!(kind, 6 | 7) {
                 if let Some(path) = platform::browse() {
@@ -1080,9 +1110,7 @@ impl Studio {
         let slots = self.stack(&mut stack, scene, layer_panel);
         let mut tools = split(&mut layers, list.with_min_y(list.bottom() - 39.), "tools");
         let selected = !self.selection.is_empty();
-        let mut delete = selected
-            && !ui.ctx().memory(|m| m.focused().is_some())
-            && ui.input(|i| i.key_pressed(Key::Delete));
+        let mut delete = selected && shortcuts && ui.input(|i| i.key_pressed(Key::Delete));
         tools.horizontal_centered(|ui| {
             let w = (ui.available_width() - 27.) / 4.;
             for (i, (name, enabled)) in [
@@ -1194,7 +1222,10 @@ impl Studio {
             });
         crate::glass::scroll_edges(&inspector, inspector_panel, &props);
         let dragging = ui.input(|i| i.pointer.any_down());
-        if before != *scene {
+        let edited = before != *scene;
+        self.picture_edited |= before.picture != scene.picture;
+        self.layout_edited = edited || undo || redo;
+        if edited {
             // One continuous turn of the wheel should take one Undo.
             let now = ui.input(|i| i.time);
             let continuing = self

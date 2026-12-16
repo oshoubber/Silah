@@ -9,6 +9,15 @@ use std::{
 pub const RAD: &str = "group:radiator";
 pub const HEADERS: [&str; 2] = ["/lpc/it8696e/0/control/1", "/lpc/it8696e/0/control/3"];
 impl State {
+    pub fn copy_layout(&mut self, from: &State) {
+        self.display_composition
+            .clone_from(&from.display_composition);
+        self.display_preset_id.clone_from(&from.display_preset_id);
+        self.display_preset_history
+            .clone_from(&from.display_preset_history);
+        self.custom_display.clone_from(&from.custom_display);
+    }
+
     // Speed edits stay independent of the profile file until explicitly saved.
     pub fn copy_speeds(&mut self, from: &State) {
         self.automatic_cooling = from.automatic_cooling;
@@ -211,10 +220,25 @@ impl Default for Light {
         }
     }
 }
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Picture {
+    pub blend: bool,
+    pub vibrance: i8,
+    pub saturation: i8,
+    pub contrast: i8,
+}
+impl Picture {
+    pub fn color_changed(self) -> bool {
+        self.vibrance != 0 || self.saturation != 0 || self.contrast != 0
+    }
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Scene {
     pub layers: Vec<Layer>,
+    pub picture: Picture,
     pub background_path: Option<String>,
     pub crop_preset: u8,
     pub image_zoom: f32,
@@ -504,7 +528,28 @@ fn decode(bytes: &[u8]) -> Option<Settings> {
     serde_json::from_value(root).ok()
 }
 impl Scene {
+    // A continuous image or a stack of overlapping layers has no unique seam.
+    pub fn split_background(&self) -> Option<[&Layer; 2]> {
+        let mut media = self.layers.iter().filter(|l| l.kind == 7);
+        let (a, b) = (media.next()?, media.next()?);
+        if media.next().is_some() {
+            return None;
+        }
+        match (a.media_region, b.media_region) {
+            (1, 2) => Some([a, b]),
+            (2, 1) => Some([b, a]),
+            _ => None,
+        }
+    }
+
+    pub fn blending(&self) -> bool {
+        self.picture.blend && self.split_background().is_some()
+    }
+
     fn normalize(&mut self) {
+        self.picture.vibrance = self.picture.vibrance.clamp(-100, 100);
+        self.picture.saturation = self.picture.saturation.clamp(-100, 100);
+        self.picture.contrast = self.picture.contrast.clamp(-100, 100);
         if self.layers.iter().all(|l| l.kind != 7)
             && let Some(path) = self.background_path.take().filter(|p| !p.is_empty())
         {

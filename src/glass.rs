@@ -1,15 +1,18 @@
 //! All panes sample the same continuous light field in screen coordinates.
 //! One velocity field is shared by the entire window, including all glass surfaces.
 mod lagoon;
+mod picture;
 use eframe::{
     egui::*,
     egui_glow::CallbackFn,
     glow::{self, HasContext},
 };
+pub use picture::paint_media;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub struct Glass {
+    picture: Option<picture::Filter>,
     program: glow::Program,
     vao: glow::VertexArray,
     sim: lagoon::Simulation,
@@ -66,6 +69,9 @@ impl Glass {
             })?;
             let get = |n| gl.get_uniform_location(program, n);
             let g = Arc::new(Self {
+                picture: picture::Filter::new(gl)
+                    .map_err(|e| eprintln!("Picture preview unavailable: {e}"))
+                    .ok(),
                 program,
                 vao,
                 sim,
@@ -82,6 +88,9 @@ impl Glass {
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
             self.sim.destroy(gl);
+            if let Some(filter) = &self.picture {
+                gl.delete_program(filter.program);
+            }
             gl.delete_vertex_array(self.vao);
             gl.delete_program(self.program)
         }

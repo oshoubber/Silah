@@ -335,6 +335,9 @@ impl App {
         }
         ui.add_space(7.);
         self.profiles(ui);
+        let button =
+            Rect::from_center_size(pos2(hero.right() - hero.width() * 0.57, y), vec2(156., 36.));
+        self.quick_display(ui, button);
     }
     fn profiles(&mut self, ui: &mut Ui) {
         let r = row(ui, ui.available_height().clamp(76., 168.));
@@ -433,19 +436,20 @@ impl App {
                     self.profile_edit = true;
                     self.profile_name.clear();
                 }
-                let mut picked = active;
+                let mut picked = None;
                 ComboBox::from_id_salt("profiles")
                     .width(186.)
                     .truncate()
                     .selected_text(active.map_or("Select profile", |i| &cfg.profiles[i].name))
                     .show_ui(ui, |ui| {
                         for (i, p) in cfg.profiles.iter().enumerate() {
-                            ui.selectable_value(&mut picked, Some(i), &p.name);
+                            if ui.selectable_label(active == Some(i), &p.name).clicked() {
+                                picked = Some(i);
+                                ui.close();
+                            }
                         }
                     });
-                if let Some(i) = picked
-                    && active != picked
-                {
+                if let Some(i) = picked {
                     self.switch_profile(ui.ctx(), i);
                 }
             }

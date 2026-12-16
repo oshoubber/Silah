@@ -409,15 +409,27 @@ pub fn slider<T: emath::Numeric>(
     step: f64,
     unit: &str,
 ) {
+    slider_with_action(ui, label, value, range, step, unit, |_| {});
+}
+pub fn slider_with_action<T: emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    step: f64,
+    unit: &str,
+    action: impl FnOnce(&mut Ui),
+) {
     let lo = range.start().to_f64();
     let hi = range.end().to_f64();
     ui.horizontal(|ui| {
         section(ui, label);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            action(ui);
             ui.spacing_mut().interact_size.y = 22.;
             ui.add(
                 DragValue::new(value)
-                    .speed(step)
+                    .speed(if lo < 0. && step == 1. { 0.1 } else { step })
                     .range(range)
                     .max_decimals(if step >= 1. { 0 } else { 2 })
                     .suffix(unit),
@@ -965,6 +977,13 @@ pub fn icon(p: &Painter, center: Pos2, k: usize, c: Color32) {
                 for end in [a, b] {
                     p.circle_filled(end, st.width * 0.5, c);
                 }
+            }
+        }
+        24 => {
+            for (y, x) in [(-6., -3.), (0., 3.), (6., -2.)] {
+                line(v(-8., y), v(x - 2., y));
+                line(v(x + 2., y), v(8., y));
+                ring(x, y, 2.);
             }
         }
         23 => {

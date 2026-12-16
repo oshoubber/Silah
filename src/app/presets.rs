@@ -1,8 +1,11 @@
 use super::*;
 use crate::studio::menu_frame;
+mod gallery;
 
 #[derive(Default)]
 pub(super) struct Picker {
+    pub(super) open: bool,
+    gallery: gallery::Gallery,
     edit: Option<Edit>,
     name: String,
     focus: bool,
@@ -19,6 +22,7 @@ enum Edit {
 
 impl Picker {
     fn begin(&mut self, edit: Edit, name: String) {
+        self.open = true;
         self.edit = Some(edit);
         self.name = name;
         self.focus = true;
@@ -46,45 +50,66 @@ fn copy_name(cfg: &Settings) -> String {
 }
 
 impl App {
-    // Write just the library and its linked layouts. Saving a preset must not
+    pub(super) fn queue_layout(&mut self) {
+        if self.studio.picture_edited
+            && let Some(i) = self.cfg.selected_preset()
+        {
+            self.cfg.display_presets[i].scene.picture = self.cfg.state.display_composition.picture;
+        }
+        let state = &self.cfg.state;
+        let saved = &self.saved.state;
+        let dirty = (self.armed || self.demo)
+            && !self.data.blocked
+            && (state.display_composition != saved.display_composition
+                || state.display_preset_id != saved.display_preset_id
+                || self.cfg.display_presets != self.saved.display_presets);
+        self.layout_due = dirty.then(|| Instant::now() + Duration::from_millis(300));
+    }
+
+    // The host restores the top-level layout on sign-in. Keep named profile
+    // snapshots and unrelated hardware edits completely out of autosave.
+    pub(super) fn flush_layout(&mut self) {
+        if self.layout_due.take().is_none() || self.data.blocked || !(self.armed || self.demo) {
+            return;
+        }
+        let mut stored = self.saved.clone();
+        stored.state.copy_layout(&self.cfg.state);
+        stored.display_presets.clone_from(&self.cfg.display_presets);
+        if !self.demo
+            && let Err(error) = save(&self.dir, &stored)
+        {
+            self.status
+                .error(format!("Could not remember the display layout. {error}"));
+            return;
+        }
+        self.saved = stored;
+    }
+
+    fn switch_display(&mut self, ctx: &Context, index: usize) {
+        let mut next = self.cfg.clone();
+        next.select_preset(index);
+        if (self.armed || self.demo) && !self.data.blocked {
+            if !self.commit(ctx, &next, Commit::Display) {
+                return;
+            }
+            if !self.demo && next.state.display_enabled && next.state.screen_brightness != 0 {
+                self.status.expect_display();
+            }
+        }
+        self.cfg = next;
+        self.studio.reset();
+        ctx.request_repaint();
+    }
+
+    // Write just the library and current layout. Saving a preset must not
     // enable a device, send an OLED frame, or persist an unrelated profile edit.
     fn store_presets(&mut self, mut next: Settings, message: String) -> bool {
         let mut stored = self.saved.clone();
-        if let Some(i) = stored.selected_preset()
-            && !next
-                .display_presets
-                .iter()
-                .any(|p| p.id == stored.display_presets[i].id)
-        {
-            stored.delete_selected_preset();
-        }
+        stored.state.copy_layout(&next.state);
         stored.display_presets.clone_from(&next.display_presets);
-        if let Some(i) = next.selected_preset() {
-            let preset = &next.display_presets[i];
-            if let Some(old) = self.cfg.display_presets.iter().find(|p| p.id == preset.id)
-                && old.scene != preset.scene
-            {
-                if stored.state.display_preset_id.as_ref() == Some(&preset.id) {
-                    stored.state.display_composition.clone_from(&preset.scene);
-                }
-                // Leave profile-specific variations and parked drafts alone.
-                for state in stored
-                    .profiles
-                    .iter_mut()
-                    .map(|p| &mut p.state)
-                    .chain(next.profiles.iter_mut().map(|p| &mut p.state))
-                {
-                    if state.display_preset_id.as_ref() == Some(&preset.id)
-                        && state.display_composition == old.scene
-                    {
-                        state.display_composition.clone_from(&preset.scene);
-                    }
-                }
-            }
-        }
         next.normalize_presets();
         stored.normalize_presets();
-        if self.armed || self.demo {
+        if (self.armed || self.demo) && !self.data.blocked {
             if !self.demo
                 && let Err(e) = save(&self.dir, &stored)
             {
@@ -93,6 +118,7 @@ impl App {
                 return false;
             }
             self.saved = stored;
+            self.layout_due = None;
             self.status.flash(message);
         } else {
             self.status
@@ -146,138 +172,150 @@ impl App {
         true
     }
 
+    fn gallery_button(&mut self, ui: &mut Ui, rect: Rect, name: &str) {
+        let response = hit(
+            ui,
+            rect,
+            "display-presets",
+            "Open display presets",
+            self.presets.open,
+        );
+        ui.painter().rect_filled(rect, 9, FIELD);
+        highlight(ui, &response, self.presets.open, 9);
+        let color = TEXT.lerp_to_gamma(BLUE, hover(ui, &response));
+        icon(ui.painter(), rect.left_center() + vec2(18., 0.), 0, color);
+        text(
+            &ui.painter()
+                .with_clip_rect(rect.shrink(6.).intersect(ui.clip_rect())),
+            rect.left_center() + vec2(35., 0.),
+            name,
+            14.,
+            color,
+        );
+        if response.on_hover_text("Switch display preset").clicked() {
+            self.presets.edit = None;
+            self.presets.open = true;
+        }
+    }
+
+    pub(super) fn quick_display(&mut self, ui: &mut Ui, rect: Rect) {
+        if !self.cfg.display_presets.is_empty() {
+            self.gallery_button(ui, rect, "Display presets");
+            self.preset_gallery(ui.ctx());
+        }
+    }
+
     pub(super) fn preset_picker(&mut self, ui: &mut Ui) {
-        let id = ui.scope_id().with("display-presets");
         let selected = self.cfg.selected_preset();
-        let name = selected.map_or("Choose…", |i| self.cfg.display_presets[i].name.as_str());
         section(ui, "Display preset");
         let changed = self.cfg.preset_changed();
-        let (anchor, save_clicked) = ui
-            .horizontal(|ui| {
-                let (r, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width() - 49., 34.), Sense::hover());
-                let anchor = hit(ui, r, id, &format!("Display preset, {name}"), false);
-                if anchor.clicked() {
-                    self.presets = Picker::default();
-                    Popup::toggle_id(ui.ctx(), id);
-                }
-                let open = Popup::is_id_open(ui.ctx(), id);
-                ui.painter().rect_filled(r, 9, FIELD);
-                highlight(ui, &anchor, open, 9);
-                let p = ui.painter();
-                text(
-                    &p.with_clip_rect(r.with_max_x(r.right() - 28.).intersect(ui.clip_rect())),
-                    r.left_center() + vec2(10., 0.),
-                    name,
-                    14.,
-                    TEXT,
-                );
-                let at = r.right_center() - vec2(15., 0.);
-                let d = 2. - 4. * motion(ui, id.with("expanded"), open);
-                p.add(Shape::line(
-                    vec![at + vec2(-4., -d), at + vec2(0., d), at + vec2(4., -d)],
-                    (1.5, DIM.lerp_to_gamma(BLUE, hover(ui, &anchor))),
-                ));
-                let hint = if selected.is_some() {
-                    format!("Save preset “{name}”")
-                } else {
-                    "Save this canvas as a preset".into()
-                };
-                let clicked = preset_save_button(ui, changed)
-                    .on_hover_text(hint)
-                    .on_disabled_hover_text("Preset is saved")
-                    .clicked();
-                (anchor, clicked)
-            })
-            .inner;
-        if save_clicked {
-            if selected.is_some() {
-                self.save_preset();
-                Popup::close_id(ui.ctx(), id);
+        ui.horizontal(|ui| {
+            let (r, _) =
+                ui.allocate_exact_size(vec2(ui.available_width() - 49., 34.), Sense::hover());
+            let name = selected.map_or_else(
+                || "Choose…".into(),
+                |i| self.cfg.display_presets[i].name.clone(),
+            );
+            self.gallery_button(ui, r, &name);
+            let hint = if selected.is_some() {
+                format!("Save preset “{name}”")
             } else {
-                self.presets.begin(Edit::SaveAs, String::new());
-                Popup::open_id(ui.ctx(), id);
+                "Save this canvas as a preset".into()
+            };
+            if preset_save_button(ui, changed)
+                .on_hover_text(hint)
+                .on_disabled_hover_text("Preset is saved")
+                .clicked()
+            {
+                if selected.is_some() {
+                    self.save_preset();
+                } else {
+                    self.presets.begin(Edit::SaveAs, String::new());
+                }
             }
-        }
-        if !Popup::is_id_open(ui.ctx(), id) {
+        });
+        self.preset_gallery(ui.ctx());
+    }
+
+    fn preset_gallery(&mut self, ctx: &Context) {
+        if !self.presets.open {
             return;
         }
-        Popup::from_response(&anchor)
-            .id(id)
-            .open_memory(None)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .align(RectAlign::BOTTOM_START)
-            .gap(6.)
-            .width(302.)
-            .frame(menu_frame())
-            .show(|ui| {
-                ui.set_width(284.);
+        let selected = self.cfg.selected_preset();
+        let mut picked = None;
+        let dialog = Modal::new(Id::unique("display-gallery"))
+            .frame(menu_frame().inner_margin(18))
+            .backdrop_color(Color32::from_black_alpha(135))
+            .show(ctx, |ui| {
                 if let Some(edit) = self.presets.edit {
+                    ui.set_width(350.);
                     self.edit_preset(ui, edit, selected);
                     return;
                 }
-                section(ui, "Display presets");
-                ui.add_space(3.);
-                if !self.cfg.display_presets.is_empty() {
-                    let mut picked = None;
-                    ScrollArea::vertical()
-                        .max_height(190.)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for (index, preset) in self.cfg.display_presets.iter().enumerate() {
-                                let r = row(ui, 31.);
-                                let active = selected == Some(index);
-                                let res = hit(ui, r, ("preset", &preset.id), &preset.name, active);
-                                highlight(ui, &res, active, 8);
-                                text(
-                                    &ui.painter()
-                                        .with_clip_rect(r.shrink(3.).intersect(ui.clip_rect())),
-                                    r.left_center() + vec2(10., 0.),
-                                    &preset.name,
-                                    14.,
-                                    if active { BLUE } else { TEXT },
-                                );
-                                if res.clicked() {
-                                    picked = Some(index);
-                                }
-                            }
-                        });
-                    if let Some(choice) = picked {
-                        if Some(choice) != selected {
-                            self.cfg.select_preset(choice);
-                            self.studio.reset();
-                        }
-                        ui.close();
-                        return;
-                    }
-                    ui.separator();
-                }
+                ui.set_width((ctx.content_rect().width() - 96.).clamp(360., 740.));
                 ui.horizontal(|ui| {
-                    if button(ui, "+  Create new")
-                        .on_hover_text("Start with a blank canvas")
-                        .clicked()
-                    {
-                        self.presets.begin(Edit::Create, String::new());
-                    }
-                    if button(ui, "Duplicate")
-                        .on_hover_text("Copy the current canvas, including edits")
-                        .clicked()
-                    {
-                        self.presets.begin(Edit::Duplicate, copy_name(&self.cfg));
-                    }
-                });
-                if let Some(i) = selected {
-                    ui.horizontal(|ui| {
-                        if button(ui, "Rename").clicked() {
-                            self.presets
-                                .begin(Edit::Rename, self.cfg.display_presets[i].name.clone());
+                    ui.heading("Display presets");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(28.), Sense::hover());
+                        let close = hit(ui, r, "dismiss", "Close presets", false);
+                        highlight(ui, &close, false, 7);
+                        icon(
+                            ui.painter(),
+                            r.center(),
+                            10,
+                            TEXT.lerp_to_gamma(BLUE, hover(ui, &close)),
+                        );
+                        if close.clicked() {
+                            ui.close();
                         }
-                        if button(ui, "Delete").clicked() {
-                            self.presets.edit = Some(Edit::Delete);
+                    });
+                });
+                if self.cfg.display_presets.is_empty() {
+                    sub(ui, "Create a blank layout or duplicate the current canvas.");
+                } else {
+                    picked = self.presets.gallery.show(
+                        ui,
+                        &self.cfg.display_presets,
+                        selected,
+                        &self.data,
+                    );
+                }
+                if self.tab == 3 {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if button(ui, "+  Create new")
+                            .on_hover_text("Start with a blank canvas")
+                            .clicked()
+                        {
+                            self.presets.begin(Edit::Create, String::new());
+                        }
+                        if button(ui, "Duplicate")
+                            .on_hover_text("Copy the current canvas, including edits")
+                            .clicked()
+                        {
+                            self.presets.begin(Edit::Duplicate, copy_name(&self.cfg));
+                        }
+                        if let Some(i) = selected {
+                            if button(ui, "Rename").clicked() {
+                                self.presets
+                                    .begin(Edit::Rename, self.cfg.display_presets[i].name.clone());
+                            }
+                            if button(ui, "Delete").clicked() {
+                                self.presets.edit = Some(Edit::Delete);
+                            }
                         }
                     });
                 }
             });
+        if let Some(index) = picked {
+            self.switch_display(ctx, index);
+        }
+        if picked.is_some() || dialog.should_close() {
+            self.presets.open = false;
+            self.presets.edit = None;
+            self.presets.gallery.close();
+            ctx.request_repaint();
+        }
     }
 
     fn edit_preset(&mut self, ui: &mut Ui, edit: Edit, selected: Option<usize>) {
@@ -414,7 +452,7 @@ mod tests {
         assert!(!app.cfg.preset_changed());
         let (stored, err) = load(&dir);
         assert!(err.is_empty());
-        assert_eq!(stored.selected_preset(), Some(0));
+        assert_eq!(stored.selected_preset(), Some(1));
         assert_eq!(stored.profiles[0], profile);
         assert_eq!(stored.display_presets[0], original);
         assert_eq!(
@@ -433,12 +471,10 @@ mod tests {
             app.saved.profiles[0].state.display_preset_id,
             Some(stored.display_presets[1].id.clone())
         );
+        let snapshot = app.saved.profiles[0].state.display_composition.clone();
         app.cfg.state.display_composition.layers[0].x += 12.;
         app.save_preset();
-        assert_eq!(
-            app.saved.profiles[0].state.display_composition,
-            app.cfg.state.display_composition
-        );
+        assert_eq!(app.saved.profiles[0].state.display_composition, snapshot);
         app.cfg.select_preset(0);
         app.cfg.select_preset(1);
         assert_eq!(
@@ -616,7 +652,137 @@ mod tests {
     }
 
     #[test]
-    fn popup_creates_and_switches_presets_at_compact_width() {
+    fn restart_restores_unsaved_background_and_reapplying_profile_restores_its_snapshot() {
+        let mut app = App::new(true, None);
+        let ctx = Context::default();
+        app.cfg.create_preset("Morning".into());
+        app.save_changes(&ctx);
+        let profile = app.saved.profiles[0].clone();
+        let original = app.saved.display_presets[0].clone();
+        let dir = std::env::temp_dir().join(format!("silah-draft-{}", std::process::id()));
+        app.dir = dir.clone();
+        app.demo = false;
+        app.armed = true;
+        let state = &mut app.cfg.state;
+        state.automatic_cooling = !state.automatic_cooling;
+        state.display_composition.picture.vibrance = 27;
+        state.display_composition.picture.blend = true;
+        state.display_composition.layers.push(Layer {
+            kind: 7,
+            media_path: Some("night.png".into()),
+            ..Default::default()
+        });
+        app.studio.picture_edited = true;
+        app.queue_layout();
+        assert!(app.layout_due.is_some());
+        app.flush_layout();
+        let (stored, err) = load(&dir);
+        assert!(err.is_empty());
+        assert_eq!(
+            stored.state.display_composition,
+            app.cfg.state.display_composition
+        );
+        assert_eq!(
+            stored.state.automatic_cooling,
+            profile.state.automatic_cooling
+        );
+        assert_eq!(stored.profiles[0], profile);
+        assert_eq!(
+            stored.display_presets[0].scene.layers,
+            original.scene.layers
+        );
+        assert_eq!(stored.display_presets[0].scene.picture.vibrance, 27);
+        app.demo = true;
+        app.cfg = stored;
+        app.switch_profile(&ctx, 0);
+        assert_eq!(app.cfg.state, profile.state);
+        assert_eq!(app.saved.state, profile.state);
+        std::fs::remove_file(dir.join("rust.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn dashboard_gallery_switches_only_the_display_at_compact_width() {
+        for scale in [1., 1.25, 2.] {
+            let mut app = App::new(true, None);
+            let ctx = Context::default();
+            theme(&ctx);
+            ctx.set_pixels_per_point(scale);
+            ctx.all_styles_mut(|s| s.animation_time = 0.);
+            ctx.run_ui(RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+            app.cfg.create_preset("Morning".into());
+            app.cfg.create_blank_preset("Night".into());
+            app.save_changes(&ctx);
+            let saved = app.saved.clone();
+            app.cfg.state.automatic_cooling = !saved.state.automatic_cooling;
+            let mut frame = |click: Option<Pos2>| {
+                let mut events = vec![];
+                if let Some(pos) = click {
+                    events.push(Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(868., 470.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        CentralPanel::no_frame().show(ui, |ui| app.dashboard(ui));
+                    },
+                );
+                out.textures_delta.clear();
+                let mut labels = BTreeMap::new();
+                for s in out.shapes {
+                    if let Shape::Text(t) = s.shape {
+                        let rect = Rect::from_min_size(t.pos, t.galley.size());
+                        if matches!(t.galley.text(), "Morning" | "Night" | "Display presets") {
+                            assert!(
+                                s.clip_rect.expand(1.).contains_rect(rect),
+                                "{rect:?} {:?}",
+                                s.clip_rect
+                            );
+                        }
+                        labels.insert(t.galley.text().to_owned(), rect);
+                    }
+                }
+                labels
+            };
+            let labels = frame(None);
+            let button = labels["Display presets"];
+            assert!(button.left() > labels["HydroShift II OLED"].right());
+            assert!(button.right() < labels["Cooling"].left());
+            frame(Some(button.center()));
+            frame(None);
+            let gallery = frame(None);
+            assert!(!gallery.contains_key("Duplicate"));
+            assert!(gallery["Morning"].right() < gallery["Night"].left());
+            frame(Some(gallery["Morning"].center() - vec2(0., 60.)));
+            assert!(!app.presets.open);
+            assert_eq!(app.saved.selected_preset(), Some(0));
+            assert_eq!(app.live.display_composition, saved.display_presets[0].scene);
+            assert_eq!(app.saved.profiles, saved.profiles);
+            assert_eq!(
+                app.saved.state.automatic_cooling,
+                saved.state.automatic_cooling
+            );
+            app.switch_profile(&ctx, 0);
+            assert_eq!(app.saved.selected_preset(), Some(1));
+            assert!(app.live.display_composition.layers.is_empty());
+        }
+    }
+
+    #[test]
+    fn gallery_creates_and_switches_presets_at_compact_width() {
         let mut app = App::new(true, None);
         let ctx = Context::default();
         theme(&ctx);

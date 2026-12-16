@@ -341,11 +341,20 @@ pub(super) fn encode(
             Ok(())
         });
         let mut canvas = Pixels::canvas();
+        let blending = scene.blending();
+        if blending
+            && let Some(pair) = scene.split_background()
+            && pair.iter().any(|l| !l.animated())
+        {
+            let still = picture::backgrounds(pair, scene.picture, true)?;
+            canvas.rgba(&imageops::rotate90(&still));
+        }
         // In the common front + curve layout an unchanged 10 Hz GIF can stay
         // in the assembled surface through five 60 Hz video frames.
-        let separate = !bake
-            && (layers.len() == 1
-                || matches!(layers,
+        let separate = blending
+            || !bake
+                && (layers.len() == 1
+                    || matches!(layers,
         [a,b] if matches!((a.media_region,b.media_region),(1,2)|(2,1))));
         let mut last = 0;
         for frame in 0..count {
@@ -358,6 +367,9 @@ pub(super) fn encode(
             let mut changed = false;
             for clip in &mut clips {
                 if clip.advance(frame, stop)? {
+                    // Only grade freshly decoded pixels. Repeated frames retain
+                    // the prior result, and overlays are composited afterwards.
+                    scene.picture.adjust_nv12(&mut clip.pixels.data);
                     if separate {
                         clip.transform.replace(&clip.pixels, &mut canvas.data);
                     } else {
@@ -372,12 +384,18 @@ pub(super) fn encode(
                 for clip in &clips {
                     clip.transform.paint(&clip.pixels, &mut canvas.data);
                 }
-                if let Some(art) = &art {
+                if !blending && let Some(art) = &art {
                     art.overlay(&mut canvas.data)
                 }
             }
             let mut buffer = buffers.try_recv().unwrap_or_default();
             buffer.clone_from(&canvas.data);
+            if blending {
+                picture::blend_video(&mut buffer);
+                if let Some(art) = &art {
+                    art.overlay(&mut buffer);
+                }
+            }
             if frames.send(buffer).is_err() {
                 break;
             }

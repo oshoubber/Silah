@@ -41,6 +41,7 @@ impl Resize {
 
 pub(super) fn nudge(ui: &Ui, canvas: &Response, stack_focus: bool) -> Vec2 {
     if !ui.is_enabled()
+        || !ui.memory(|m| m.allows_interaction(ui.layer_id()))
         || Popup::is_any_open(ui.ctx())
         || !(stack_focus || canvas.has_focus() || ui.memory(|m| m.focused().is_none()))
     {

@@ -21,7 +21,9 @@ use std::{
 mod foundation;
 mod legacy;
 mod movie;
+mod picture;
 pub(crate) use movie::preview_frames;
+pub(crate) use picture::FEATHER;
 mod pixels;
 struct Temporary(PathBuf);
 impl Drop for Temporary {
@@ -124,7 +126,12 @@ pub fn prepare_stream(
         return Ok(None);
     }
     let bake = !scene.layers.iter().any(Layer::live) && scene.layers.iter().any(|l| !l.animated());
+    let picture = Picture {
+        blend: scene.blending(),
+        ..scene.picture
+    };
     if !bake
+        && picture == Picture::default()
         && !layers.iter().any(|l| l.media_free_pan)
         && let Some(path) = legacy::lookup(&layers)
     {
@@ -132,8 +139,16 @@ pub fn prepare_stream(
     }
     let mut key = Sha256::new();
     key.update(b"Silah-60-rust-2");
-    if bake {
-        for layer in scene.layers.iter().filter(|l| !l.animated()) {
+    if picture != Picture::default() {
+        key.update(b"picture-v1");
+        key.update(serde_json::to_vec(&picture)?);
+    }
+    if bake || picture.blend {
+        for layer in scene
+            .layers
+            .iter()
+            .filter(|l| !l.animated() && (bake || l.kind == 7))
+        {
             key.update(serde_json::to_vec(layer)?);
             if let Some(path) = layer.path() {
                 let m = fs::metadata(path)?;
@@ -374,6 +389,21 @@ pub(crate) fn text_mask(
 // The device accepts portrait scans. Draw only occupied pixels into that
 // orientation so a changed temperature doesn't rotate a second full framebuffer.
 fn render(scene: &Scene, s: &Snapshot, overlay: bool, portrait: bool) -> io::Result<RgbaImage> {
+    render_layers(scene, s, overlay, portrait, false)
+}
+
+pub fn preset_preview(scene: &Scene, s: &Snapshot) -> io::Result<RgbaImage> {
+    let image = render_layers(scene, s, false, false, true)?;
+    Ok(imageops::thumbnail(&image, 458, 216))
+}
+
+fn render_layers(
+    scene: &Scene,
+    s: &Snapshot,
+    overlay: bool,
+    portrait: bool,
+    preview: bool,
+) -> io::Result<RgbaImage> {
     let mut img = RgbaImage::from_pixel(
         if portrait { H } else { W },
         if portrait { W } else { H },
@@ -401,17 +431,35 @@ fn render(scene: &Scene, s: &Snapshot, overlay: bool, portrait: bool) -> io::Res
             }
         }
     };
-    for l in scene.layers.iter().rev().filter(|l| !l.animated()) {
+    let blending = scene.blending();
+    if blending
+        && let Some(pair) = scene.split_background()
+        && (preview || !pair.iter().any(|l| l.animated()))
+    {
+        let mut background = picture::backgrounds(pair, scene.picture, false)?;
+        picture::blend_image(&mut background);
+        img = if portrait {
+            imageops::rotate90(&background)
+        } else {
+            background
+        };
+    }
+    for l in scene
+        .layers
+        .iter()
+        .rev()
+        .filter(|l| (!blending || l.kind != 7) && (preview || !l.animated()))
+    {
         let x = l.x.clamp(-5000., 5000.) as i64;
         let y = l.y.clamp(-3000., 3000.) as i64;
         let color = rgba(&l.color);
         match l.kind {
-            6 | 7 => blend(
-                &mut img,
-                &source(l)?,
-                if l.kind == 7 { l.region().0 as i64 } else { x },
-                if l.kind == 7 { 0 } else { y },
-            ),
+            6 => blend(&mut img, &source(l)?, x, y),
+            7 => {
+                let mut image = source(l)?;
+                scene.picture.adjust_image(&mut image);
+                blend(&mut img, &image, l.region().0 as i64, 0);
+            }
             4 | 5 => {
                 let (w, h) = (
                     l.width.clamp(1., 4576.) as u32,
@@ -552,16 +600,49 @@ mod tests {
         );
         println!("First encode {elapsed:?}, warm cache {:?}", now.elapsed());
         assert_eq!(old, file.metadata().unwrap().modified().unwrap());
-        let data = command(&exe)
-            .args(["-loglevel", "error", "-i"])
-            .arg(&file)
-            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-            .output()
-            .unwrap()
-            .stdout;
+        let decode = |path: &Path| {
+            command(&exe)
+                .args(["-loglevel", "error", "-i"])
+                .arg(path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let data = decode(&file);
         assert_eq!(data.len(), 1080 * 2288 * 3);
         assert!(data[(500 * 1080 + 540) * 3 + 2] > 220);
         assert!(data[(1920 * 1080 + 540) * 3] > 220);
+        scene.picture.blend = true;
+        assert!(prepare(&scene, &dir, &stop, |_| {}).is_err());
+        stop.store(false, Ordering::Relaxed);
+        let blended = prepare(&scene, &dir, &stop, |_| {}).unwrap().unwrap();
+        assert_ne!(file, blended);
+        let frame = decode(&blended);
+        for x in [1503, 1504] {
+            let i = (x * 1080 + 540) * 3;
+            assert!((90..165).contains(&frame[i]) && (90..165).contains(&frame[i + 2]));
+        }
+        // One still and one moving side need the same seam even when there
+        // is a separate, live temperature overlay.
+        let mut mixed = scene.clone();
+        let still = dir.join("curve.png");
+        RgbaImage::from_pixel(4, 4, Rgba([255, 0, 0, 255]))
+            .save(&still)
+            .unwrap();
+        mixed.layers[2].media_path = Some(still.to_string_lossy().into_owned());
+        mixed.picture.saturation = -100;
+        let mixed_file = prepare(&mixed, &dir, &stop, |_| {}).unwrap().unwrap();
+        let pixels = decode(&mixed_file);
+        for (x, expected) in [(500, 29u8), (1504, 53), (1920, 76)] {
+            let rgb = &pixels[(x * 1080 + 540) * 3..][..3];
+            assert!(rgb.iter().all(|v| v.abs_diff(expected) < 9), "{x} {rgb:?}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        scene.picture.blend = false;
+        scene.picture.saturation = -100;
+        assert!(prepare(&scene, &dir, &stop, |_| {}).is_err());
+        scene.picture.saturation = 0;
         scene.layers[1].media_zoom = 2.;
         assert!(prepare(&scene, &dir, &stop, |_| {}).is_err());
         fs::remove_dir_all(dir).unwrap();

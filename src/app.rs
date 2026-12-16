@@ -60,6 +60,7 @@ pub struct App {
     studio: Studio,
     curve_editor: curve::Editor,
     presets: presets::Picker,
+    layout_due: Option<Instant>,
     profile_name: String,
     delete: bool,
     history: dashboard::History,
@@ -281,6 +282,7 @@ impl App {
             studio: Studio::default(),
             curve_editor: curve::Editor::default(),
             presets: Default::default(),
+            layout_due: None,
             profile_name,
             delete: false,
             history: dashboard::History::default(),
@@ -388,9 +390,13 @@ impl App {
         }
     }
     fn switch_profile(&mut self, ctx: &Context, i: usize) {
-        let old = self.active_index().filter(|&index| {
-            self.cfg.state != self.saved.state && self.cfg.state != self.cfg.profiles[index].state
-        });
+        let old = self
+            .active_index()
+            .filter(|&index| index != i)
+            .filter(|&index| {
+                self.cfg.state != self.saved.state
+                    && self.cfg.state != self.cfg.profiles[index].state
+            });
         let mut next = self.cfg.clone();
         let profile = &next.profiles[i];
         next.active_profile_id = Some(profile.id.clone());
@@ -409,10 +415,13 @@ impl App {
                 .insert(self.cfg.profiles[old].id.clone(), self.cfg.state.clone());
         }
         self.cfg.active_profile_id = next.active_profile_id;
-        self.cfg.state = self
-            .profile_edits
-            .remove(&next.profiles[i].id)
-            .unwrap_or(next.state);
+        self.cfg.state = if let Some(mut draft) = self.profile_edits.remove(&next.profiles[i].id) {
+            draft.copy_layout(&next.state);
+            draft
+        } else {
+            next.state
+        };
+        self.layout_due = None;
         self.cfg.normalize_presets();
         self.studio.reset();
         self.curve_editor = curve::Editor::default();
@@ -446,19 +455,7 @@ impl App {
             display_only
                 .display_presets
                 .clone_from(&next.display_presets);
-            display_only
-                .state
-                .display_preset_id
-                .clone_from(&next.state.display_preset_id);
-            display_only
-                .state
-                .display_preset_history
-                .clone_from(&next.state.display_preset_history);
-            display_only
-                .state
-                .custom_display
-                .clone_from(&next.state.custom_display);
-            display_only.state.display_composition = next.state.display_composition.clone();
+            display_only.state.copy_layout(&next.state);
             display_only.normalize_presets();
             display_only.state.screen_brightness = next.state.screen_brightness;
             display_only.state.display_enabled = next.state.display_enabled;
@@ -480,6 +477,9 @@ impl App {
             active.copy_speeds(&self.live);
         }
         let changed = self.live != active;
+        // The startup layout can be newer than what the OLED is playing.
+        let layout_changed = self.live.display_composition != active.display_composition;
+        self.layout_due = None;
         self.live = active;
         if mode != Commit::Display {
             self.before_preview = None;
@@ -493,7 +493,7 @@ impl App {
         let b = &self.saved.state;
         let display = first
             || send
-            || a.display_composition != b.display_composition
+            || layout_changed
             || a.display_enabled != b.display_enabled
             || (b.screen_brightness == 0 && a.screen_brightness > 0);
         let brightness = a.screen_brightness != b.screen_brightness;
@@ -511,13 +511,17 @@ impl App {
             self.command(Cmd::Sync(Box::new(self.live.clone())));
         }
         if display {
-            runtime::request(Request::Display(runtime::display_action(a, send)));
+            runtime::request(Request::Display(runtime::display_action(
+                a,
+                send || layout_changed,
+            )));
         } else if brightness && a.display_enabled {
             runtime::request(Request::Display(Action::Brightness(a.screen_brightness)));
         }
         true
     }
     fn restore(&mut self) {
+        self.layout_due = None;
         if let Some(previous) = self.before_preview.take() {
             self.live.copy_speeds(&previous);
             self.command(Cmd::Sync(Box::new(self.live.clone())));
@@ -846,6 +850,7 @@ impl Drop for App {
 }
 impl eframe::App for App {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.flush_layout();
         if let (Some(gl), Some(g)) = (gl, self.glass.take()) {
             g.destroy(gl)
         }
@@ -922,6 +927,7 @@ impl eframe::App for App {
         if (self.armed || self.demo)
             && !self.confirm
             && !self.updater.open()
+            && !self.presets.open
             && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S))
         {
             self.save_changes(ctx);
@@ -942,7 +948,10 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         shell::pointer::update(&ctx);
-        shell::set_caption_state(self.confirm || self.updater.open(), ctx.zoom_factor());
+        shell::set_caption_state(
+            self.confirm || self.updater.open() || self.presets.open,
+            ctx.zoom_factor(),
+        );
         CentralPanel::no_frame().show(ui, |ui| {
             let r = ui.max_rect();
             let radius = shell::corner_radius(&ctx);
@@ -978,6 +987,9 @@ impl eframe::App for App {
                         self.armed || self.demo,
                         &mut error,
                     );
+                    if self.studio.layout_edited {
+                        self.queue_layout();
+                    }
                     self.preset_picker(&mut split(ui, preset_rect, "display-preset"));
                     if !error.is_empty() {
                         self.status.error(error);
@@ -1005,6 +1017,14 @@ impl eframe::App for App {
             }
             if !ctx.input(|i| i.focused) {
                 jog = (0, 0)
+            }
+            if let Some(due) = self.layout_due {
+                let wait = due.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    ctx.request_repaint_after(wait);
+                } else if !ctx.input(|i| i.pointer.any_down()) {
+                    self.flush_layout();
+                }
             }
             if self.studio.jog != jog {
                 self.command(Cmd::Jog(jog.0, jog.1));
