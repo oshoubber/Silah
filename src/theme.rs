@@ -174,8 +174,7 @@ pub fn send_button(ui: &mut Ui, sending: bool) -> Response {
     const NAME: &str = "Send to display";
     // Keep the footer and the canvas hint in place throughout the transfer.
     let backing = ui.painter().add(Shape::Noop);
-    let font = bold(14.);
-    let label = ui.painter().layout_no_wrap(NAME.into(), font.clone(), BLUE);
+    let label = ui.painter().layout_no_wrap(NAME.into(), bold(14.), BLUE);
     let width = label.size().x + 2. * ui.spacing().button_padding.x;
     let response = ui.add_enabled(
         !sending,
@@ -195,14 +194,17 @@ pub fn send_button(ui: &mut Ui, sending: bool) -> Response {
             .on_hover_text("Save settings and send this composition to the OLED");
     }
     response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, false, "Saving"));
-    let text = ui.painter().layout_no_wrap("Saving".into(), font, BLUE);
+    progress_label(ui, center, "Saving", BLUE);
+    response
+}
+pub fn progress_label(ui: &Ui, center: Pos2, label: &str, color: Color32) {
+    let text = ui.painter().layout_no_wrap(label.into(), bold(14.), color);
     let start = center - vec2((text.size().x + 26.) * 0.5, text.size().y * 0.5);
     let spinner = pos2(start.x + text.size().x + 17., center.y);
-    ui.painter().galley(start, text, BLUE);
+    ui.painter().galley(start, text, color);
     Spinner::new()
         .color(BLUE)
         .paint_at(ui, Rect::from_center_size(spinner, Vec2::splat(18.)));
-    response
 }
 pub fn apply_button(ui: &mut Ui, enabled: bool) -> Response {
     labeled_action(ui, enabled, "Apply", |p, at, color| {

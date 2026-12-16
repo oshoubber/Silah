@@ -252,7 +252,12 @@ impl App {
                     self.edit_preset(ui, edit, selected);
                     return;
                 }
-                ui.set_width((ctx.content_rect().width() - 96.).clamp(360., 740.));
+                let width = match self.cfg.display_presets.len() {
+                    0 | 1 => 420.,
+                    2 => 490.,
+                    _ => 740.,
+                };
+                ui.set_width((ctx.content_rect().width() - 96.).clamp(360., width));
                 ui.horizontal(|ui| {
                     ui.heading("Display presets");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -277,12 +282,16 @@ impl App {
                         ui,
                         &self.cfg.display_presets,
                         selected,
+                        self.status.sending(),
                         &self.data,
                     );
                 }
                 if self.tab == 3 {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
+                        if self.status.sending() {
+                            ui.disable();
+                        }
                         if button(ui, "+  Create new")
                             .on_hover_text("Start with a blank canvas")
                             .clicked()
@@ -310,7 +319,7 @@ impl App {
         if let Some(index) = picked {
             self.switch_display(ctx, index);
         }
-        if picked.is_some() || dialog.should_close() {
+        if dialog.should_close() {
             self.presets.open = false;
             self.presets.edit = None;
             self.presets.gallery.close();
@@ -708,6 +717,154 @@ mod tests {
     }
 
     #[test]
+    fn two_preset_gallery_keeps_cards_still_and_unclipped() {
+        for scale in [1.25, 1., 1.5, 2.] {
+            let ctx = Context::default();
+            theme(&ctx);
+            ctx.set_pixels_per_point(scale);
+            ctx.run_ui(RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+            let mut app = App::new(true, None);
+            app.cfg.create_blank_preset("First".into());
+            app.cfg.create_blank_preset("Second".into());
+            app.presets.open = true;
+            let mut previous = None;
+            let mut spinner = None;
+            for frame in 0..36 {
+                match frame {
+                    12 => app.status.expect_display(),
+                    24 => app.status.notice("@display-ready".into()),
+                    _ => {}
+                }
+                let mut events = Vec::new();
+                if frame == 18 {
+                    let pos = previous.unwrap_or(Rect::NOTHING).center();
+                    events.push(Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        events.push(Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        events,
+                        time: Some(frame as f64 / 60.),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(990., 660.))),
+                        ..Default::default()
+                    },
+                    |_| app.preset_gallery(&ctx),
+                );
+                output.textures_delta.clear();
+                if frame < 3 {
+                    continue;
+                }
+                let (card, clip) = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Rect(r)
+                            if (180.0..340.).contains(&r.rect.width())
+                                && (120.0..210.).contains(&r.rect.height()) =>
+                        {
+                            Some((r.rect, s.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .expect("preset card");
+                assert!(
+                    clip.expand(0.5).contains_rect(card),
+                    "scale {scale} frame {frame} card {card:?} clipped by {clip:?}"
+                );
+                if let Some(last) = previous {
+                    assert_eq!(card, last, "scale {scale} frame {frame}");
+                }
+                previous = Some(card);
+                let loading = output.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "Loading" => Some(t.pos),
+                    _ => None,
+                });
+                assert_eq!(loading.is_some(), (12..24).contains(&frame));
+                assert_eq!(app.cfg.selected_preset(), Some(1));
+                assert!(app.presets.open);
+                if let Some(pos) = loading {
+                    assert!(pos.x > card.right(), "only the second card is loading");
+                    let point = output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Path(path) if path.points[0].x > pos.x => Some(path.points[0]),
+                            _ => None,
+                        })
+                        .expect("spinner beside Loading");
+                    assert_ne!(spinner, Some(point));
+                    spinner = Some(point);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_presets_keeps_the_header_and_display_actions_in_place() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut app = App::new(true, None);
+        app.tab = 3;
+        for i in 1..=10 {
+            app.cfg.create_blank_preset(format!("Layout {i}"));
+        }
+        app.presets.open = true;
+        let mut fixed = None;
+        let mut last_visible = false;
+        for frame in 0..45 {
+            let mut events = vec![Event::PointerMoved(pos2(490., 300.))];
+            if (6..20).contains(&frame) {
+                events.push(Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0., -3.),
+                    phase: TouchPhase::Move,
+                    source: MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(980., 600.))),
+                    time: Some(frame as f64 / 60.),
+                    events,
+                    ..Default::default()
+                },
+                |_| app.preset_gallery(&ctx),
+            );
+            out.textures_delta.clear();
+            if frame < 4 {
+                continue;
+            }
+            let mut controls = Vec::new();
+            for shape in out.shapes {
+                if let Shape::Text(t) = shape.shape {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    match t.galley.text() {
+                        "Layout 10" => last_visible = shape.clip_rect.contains_rect(rect),
+                        "Display presets" | "+  Create new" | "Duplicate" | "Rename" | "Delete" => {
+                            assert!(shape.clip_rect.contains_rect(rect));
+                            controls.push(rect);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(controls.len(), 5);
+            assert_eq!(fixed.get_or_insert_with(|| controls.clone()), &controls);
+        }
+        assert!(last_visible);
+    }
+
+    #[test]
     fn dashboard_gallery_switches_only_the_display_at_compact_width() {
         for scale in [1., 1.25, 2.] {
             let mut app = App::new(true, None);
@@ -770,9 +927,13 @@ mod tests {
             frame(Some(button.center()));
             frame(None);
             let gallery = frame(None);
-            assert!(!gallery.contains_key("Duplicate"));
+            for action in ["+  Create new", "Duplicate", "Rename", "Delete"] {
+                assert!(!gallery.contains_key(action));
+            }
             assert!(gallery["Morning"].right() < gallery["Night"].left());
             frame(Some(gallery["Morning"].center() - vec2(0., 60.)));
+            assert!(frame(None).contains_key("Night"));
+            frame(Some(pos2(15., 15.)));
             assert!(!app.presets.open);
             assert_eq!(app.saved.selected_preset(), Some(0));
             assert_eq!(app.live.display_composition, saved.display_presets[0].scene);
@@ -850,7 +1011,7 @@ mod tests {
         let day = render(None, "", "Day").unwrap();
         render(Some(day), "", "");
         assert!(render(None, "", "Day").is_some());
-        render(Some(anchor), "", "");
+        assert!(render(None, "", "Duplicate").is_some());
         assert!(render(None, "", "Custom").is_none());
         let delete = render(None, "", "Delete").unwrap();
         render(Some(delete), "", "");

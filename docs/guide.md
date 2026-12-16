@@ -72,7 +72,7 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 
 ## Display studio
 
-- Open **Display presets** on the Dashboard or click the preset name beside Brightness. Click a thumbnail to send that layout to the OLED. In Display, **Create new** starts blank and **Duplicate** copies the current canvas, including edits.
+- Open **Display presets** on the Dashboard or click the preset name beside Brightness. Click a thumbnail to send that layout to the OLED. The card shows **Loading** during the transfer. The gallery stays open so you can try another preset. Press Esc to close it. In Display, **Create new** starts blank and **Duplicate** copies the current canvas, including edits.
 - Click the sliders icon beside Brightness to preview **Vibrance** and **Contrast**. **Blend curve** softens the seam between two media layers, one on Front and one on Curve. These settings follow the selected preset and leave text and readings sharp. Use **Send to display** to see the result on the OLED.
 - Silah remembers your last canvas across restarts. Select the current profile again to restore its saved layout, or use **Save profile** to keep the new layout in that profile.
 - Deleting the selected preset restores the last preset you used in this profile that still exists. If none remains in your history, the canvas keeps its layout. Other profiles keep their saved layouts.

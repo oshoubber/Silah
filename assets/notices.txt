@@ -1,6 +1,6 @@
 Silah third-party notices
 Cargo target x86_64-pc-windows-msvc
-Cargo.lock SHA-256 367D25607C5828B6E1A7E7BC1D4ACA363E4F58C8EA841894FDDD49B019323529
+Cargo.lock SHA-256 F1ED8F3A86CF3A71912D3C92314259902877F0F8DBB4428C08ED3F0791E7395B
 
 The Cargo inventory includes normal and build dependencies for this target.
 License expressions are from package metadata. Notices that differ only in spacing are shared.
