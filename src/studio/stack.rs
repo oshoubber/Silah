@@ -161,6 +161,26 @@ fn blocks(layers: &[Layer]) -> Vec<Block<'_>> {
     list
 }
 
+// Match the layer hierarchy even for older scenes with interleaved groups.
+// A moving child can align to the rest of its group without targeting itself.
+pub(super) fn guide_bounds(
+    layers: &[Layer],
+    selection: &BTreeSet<usize>,
+    bounds: impl Fn(usize, &Layer) -> Rect,
+) -> Vec<Rect> {
+    blocks(layers)
+        .into_iter()
+        .filter_map(|block| {
+            block
+                .members
+                .into_iter()
+                .filter(|i| !selection.contains(i) && layers[*i].kind != 7)
+                .map(|i| bounds(i, &layers[i]))
+                .reduce(Rect::union)
+        })
+        .collect()
+}
+
 #[test]
 fn grouping_uses_available_numbers_and_keeps_interleaved_groups_together() {
     let mut scene = Scene::default();
@@ -556,8 +576,7 @@ impl Studio {
             });
         crate::glass::scroll_edges(ui, panel, &rows);
         self.stack_focus = stack_focus;
-        let slots = neighbors(&list, &self.selection);
-        let target = if let Some((src, slot)) = dropped {
+        if let Some((src, slot)) = dropped {
             let index = slot.index;
             self.selection = src.indices.clone();
             if !src.header {
@@ -569,24 +588,10 @@ impl Studio {
                     scene.layers[i].group_name.clone_from(&group);
                 }
             }
-            Some(index)
-        } else if (stack_focus || ui.memory(|m| m.focused().is_none()))
-            && !Popup::is_any_open(ui.ctx())
-        {
-            [Key::ArrowUp, Key::ArrowDown]
-                .into_iter()
-                .zip(slots)
-                .find_map(|(key, slot)| {
-                    slot.filter(|_| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)))
-                })
-        } else {
-            None
-        };
-        if let Some(slot) = target {
-            self.selection = move_layers(&mut scene.layers, &self.selection, slot);
+            self.selection = move_layers(&mut scene.layers, &self.selection, index);
             ui.ctx().request_repaint();
             return neighbors(&blocks(&scene.layers), &self.selection);
         }
-        slots
+        neighbors(&list, &self.selection)
     }
 }

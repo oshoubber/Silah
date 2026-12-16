@@ -600,8 +600,8 @@ impl Studio {
                 }
             }
         }
-        let dx = if self.selection.is_empty() {
-            0.
+        let nudge = if self.selection.is_empty() {
+            Vec2::ZERO
         } else {
             manipulation::nudge(ui, &resp, self.stack_focus)
         };
@@ -615,17 +615,15 @@ impl Studio {
                 .map(|i| bounds(studio, i, &scene.layers[i]))
                 .reduce(Rect::union)
         };
-        let targets = |studio: &Self, scene: &Scene, center| {
-            manipulation::Targets::new(
-                center,
-                scene
-                    .layers
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, l)| l.kind != 7 && !studio.selection.contains(i))
-                    .map(|(i, l)| bounds(studio, i, l)),
-            )
+        let moving = (resp.dragged() && self.resize.is_none()) || nudge != Vec2::ZERO;
+        let objects = if moving {
+            stack::guide_bounds(&scene.layers, &self.selection, |i, layer| {
+                bounds(self, i, layer)
+            })
+        } else {
+            Vec::new()
         };
+        let targets = |center| manipulation::Targets::new(center, objects.iter().copied());
         if let Some(resize) = self.resize
             && let Some(delta) = resp.total_drag_delta()
             && self.selection.contains(&resize.index)
@@ -635,8 +633,8 @@ impl Studio {
             if l.uses_font() {
                 prepare(self, resize.index, l);
             }
-        } else if resp.dragged() || dx != 0. {
-            let raw = resp.drag_delta() / z + vec2(dx, 0.);
+        } else if moving {
+            let raw = resp.drag_delta() / z + nudge;
             let mut d = raw;
             if let Some(delta) = resp.total_drag_delta()
                 && let Some(moving) = moving_bounds(self, scene)
@@ -644,7 +642,7 @@ impl Studio {
                 // Track the unsnapped pointer from the press. Slow drags must
                 // still escape a guide, even in subpixel steps.
                 let center = *self.drag_center.get_or_insert(moving.center()) + delta;
-                d = (targets(self, scene, center).snap(center, r, x) - moving.center()) / z;
+                d = (targets(center).snap(center, r, x) - moving.center()) / z;
             }
             for &i in &self.selection {
                 let l = &mut scene.layers[i];
@@ -693,10 +691,8 @@ impl Studio {
             }
         }
         p.vline(x, r.y_range(), (1., Color32::from_white_alpha(74)));
-        if ((resp.dragged() && self.resize.is_none()) || dx != 0.)
-            && let Some(moving) = moving_bounds(self, scene)
-        {
-            targets(self, scene, moving.center()).paint(&p, r, x, moving);
+        if moving && let Some(moving) = moving_bounds(self, scene) {
+            targets(moving.center()).paint(&p, r, x, moving);
         }
         if scene.layers.is_empty() {
             p.text(
@@ -1435,7 +1431,8 @@ mod tests {
     fn inspector_fits_default_window_and_scrolls_at_minimum_height() {
         for kind in [0, 1, 4, 7] {
             for scale in [1., 1.25, 1.5, 2.] {
-                for (window, fits) in [(vec2(1240., 810.), true), (vec2(980., 650.), false)] {
+                // The compact shape inspector fits without a separate opacity track.
+                for (window, fits) in [(vec2(1240., 810.), true), (vec2(980., 650.), kind == 4)] {
                     let ctx = Context::default();
                     theme(&ctx);
                     let mut studio = Studio::default();

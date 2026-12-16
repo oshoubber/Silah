@@ -36,6 +36,49 @@ fn shift_click_moves_two_groups_and_toggles_a_whole_group_off() {
 }
 
 #[test]
+fn guides_ignore_child_centers_and_snap_to_the_whole_group() {
+    let shape = |x, y, width, group: Option<&str>| Layer {
+        kind: 4,
+        x,
+        y,
+        width,
+        height: 60.,
+        group_name: group.map(str::to_owned),
+        ..Default::default()
+    };
+    // The two children have centers at 120 and 180 preview points.
+    // Their combined bounds are 100..200, so only 150 should attract the drag.
+    let mut app = Canvas::new(vec![
+        shape(60., 40., 40., None),
+        shape(200., 300., 80., Some("Readings")),
+        shape(900., 600., 100., None),
+        shape(320., 380., 80., Some("Readings")),
+    ]);
+    let start = outline(&app.frame(vec![], Modifiers::NONE)).center();
+    app.press(start);
+    for (x, expected) in [(122., 122.), (148., 150.), (178., 178.)] {
+        let shapes = app.frame(vec![Event::PointerMoved(pos2(x, 35.))], Modifiers::NONE);
+        assert_eq!(outline(&shapes).center(), pos2(expected, 35.));
+        let guides: Vec<_> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                Shape::LineSegment { points, .. }
+                    if points[0].x == points[1].x && points[0].x < 200. =>
+                {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .collect();
+        if expected == 150. {
+            assert_eq!(guides, [150.]);
+        } else {
+            assert!(guides.is_empty());
+        }
+    }
+}
+
+#[test]
 fn center_guides_use_each_screen_and_the_combined_canvas() {
     for x in [376., 572., 948.] {
         let mut app = Canvas::new(vec![Layer {
@@ -362,10 +405,13 @@ fn duplicate_preserves_group_and_arrows_move_only_the_copy() {
     app.frame(vec![], Modifiers::NONE);
     app.arrow(Key::ArrowRight, Modifiers::NONE);
     app.arrow(Key::ArrowLeft, Modifiers::SHIFT);
+    app.arrow(Key::ArrowDown, Modifiers::SHIFT);
+    app.arrow(Key::ArrowUp, Modifiers::NONE);
     for (copy, original) in app.scene.layers.iter().zip(&layers) {
         assert_eq!(copy.group_name.as_deref(), Some("Group 2"));
         assert_eq!(copy.kind, original.kind);
         assert_eq!(copy.x, original.x + 32. + 1. - 10.);
+        assert_eq!(copy.y, original.y + 32. + 10. - 1.);
     }
     assert_eq!(&app.scene.layers[3..], &layers);
     app.studio.selection = BTreeSet::from([0]);

@@ -155,7 +155,20 @@ pub fn color(ui: &mut Ui, value: &mut String, alpha: bool) {
     let mut opacity = (f32::from(a) * 100. / 255.).round() as u8;
     let before = opacity;
     if alpha {
-        slider(ui, "Opacity", &mut opacity, 0..=100, 1., "%");
+        ui.horizontal(|ui| {
+            section(ui, "Opacity");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    DragValue::new(&mut opacity)
+                        .range(0..=100)
+                        .speed(0.1)
+                        .min_size(vec2(68., 30.))
+                        .update_while_editing(false)
+                        .suffix("%"),
+                )
+                .on_hover_text("Drag to adjust or click to type a percentage");
+            });
+        });
     }
     if chosen != [r, g, b] || opacity != before {
         let [r, g, b] = chosen;
@@ -260,30 +273,70 @@ mod tests {
         }
     }
 
+    fn percent_field(ctx: &Context, value: &mut String) -> Pos2 {
+        let shapes = frame(ctx, value, true, vec![]);
+        shapes
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Text(t) if t.galley.text() == "%" => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .expect("opacity percentage")
+    }
+
     #[test]
-    fn inspector_slider_can_hide_and_restore_the_exact_rgb() {
+    fn opacity_drag_moves_one_percent_per_ten_points() {
         let ctx = Context::default();
         theme(&ctx);
         let mut value = String::from("#FF1234CD");
-        let drag = |value: &mut String, end| {
-            let shapes = frame(&ctx, value, true, vec![]);
-            let thumb = shapes
-                .iter()
-                .find_map(|s| match s {
-                    Shape::Rect(r) if r.rect.height() == 12. && r.rect.width() == 18. => {
-                        Some(r.rect.center())
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            frame(&ctx, value, true, press(thumb, true));
-            let p = pos2(end, thumb.y);
-            frame(&ctx, value, true, vec![Event::PointerMoved(p)]);
-            frame(&ctx, value, true, press(p, false));
-        };
-        drag(&mut value, 291.);
-        assert_eq!(value, "#001234CD");
-        drag(&mut value, 518.);
+        let pos = percent_field(&ctx, &mut value);
+        frame(&ctx, &mut value, true, press(pos, true));
+        for (distance, expected) in [
+            (10., "#FC1234CD"),
+            (30., "#F71234CD"),
+            (20., "#FA1234CD"),
+            (0., "#FF1234CD"),
+        ] {
+            let moved = pos - vec2(distance, 0.);
+            frame(&ctx, &mut value, true, vec![Event::PointerMoved(moved)]);
+            assert_eq!(value, expected);
+        }
+        frame(&ctx, &mut value, true, press(pos, false));
         assert_eq!(value, "#FF1234CD");
+    }
+
+    #[test]
+    fn typing_opacity_preserves_rgb_at_both_limits_and_escape_cancels() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut value = String::from("#741234CD");
+        for (text, key, expected) in [
+            ("65", Key::Escape, "#741234CD"),
+            ("0", Key::Enter, "#001234CD"),
+            ("47", Key::Enter, "#781234CD"),
+            ("100", Key::Enter, "#FF1234CD"),
+        ] {
+            let pos = percent_field(&ctx, &mut value);
+            for down in [true, false] {
+                frame(&ctx, &mut value, true, press(pos, down));
+            }
+            frame(&ctx, &mut value, true, vec![]);
+            assert!(ctx.text_edit_focused());
+            frame(&ctx, &mut value, true, vec![Event::Text(text.into())]);
+            frame(
+                &ctx,
+                &mut value,
+                true,
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            frame(&ctx, &mut value, true, vec![]);
+            assert_eq!(value, expected);
+        }
     }
 }

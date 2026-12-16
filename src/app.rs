@@ -1656,6 +1656,7 @@ mod ui_tests {
         assert_eq!(order(&p), "012345");
         p.drag(3, pos2(97., 207.), pos2(97., 323.));
         assert_eq!(order(&p), "230145");
+        let before = p.app.cfg.state.display_composition.layers.clone();
         p.cycle(
             3,
             vec![Event::Key {
@@ -1666,6 +1667,21 @@ mod ui_tests {
                 modifiers: Modifiers::NONE,
             }],
         );
+        assert_eq!(order(&p), "230145");
+        for (i, layer) in p
+            .app
+            .cfg
+            .state
+            .display_composition
+            .layers
+            .iter()
+            .enumerate()
+        {
+            let step = if (2..4).contains(&i) { 1. } else { 0. };
+            assert_eq!(layer.y, before[i].y - step);
+            assert_eq!(layer.x, before[i].x);
+        }
+        p.click(3, 36., 635.);
         assert_eq!(order(&p), "012345");
         p.click(3, 97., 207.);
         p.click(3, 97., 247.);

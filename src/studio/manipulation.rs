@@ -39,18 +39,18 @@ impl Resize {
     }
 }
 
-pub(super) fn nudge(ui: &Ui, canvas: &Response, stack_focus: bool) -> f32 {
+pub(super) fn nudge(ui: &Ui, canvas: &Response, stack_focus: bool) -> Vec2 {
     if !ui.is_enabled()
         || Popup::is_any_open(ui.ctx())
         || !(stack_focus || canvas.has_focus() || ui.memory(|m| m.focused().is_none()))
     {
-        return 0.;
+        return Vec2::ZERO;
     }
     ui.input_mut(|input| {
         if input.pointer.any_down() {
-            return 0.;
+            return Vec2::ZERO;
         }
-        let mut dx = 0.;
+        let mut delta = Vec2::ZERO;
         input.events.retain(|e| {
             if let Event::Key {
                 key,
@@ -61,15 +61,20 @@ pub(super) fn nudge(ui: &Ui, canvas: &Response, stack_focus: bool) -> f32 {
                 && !modifiers.command
                 && !modifiers.alt
                 && !modifiers.ctrl
-                && matches!(key, Key::ArrowLeft | Key::ArrowRight)
             {
                 let step = if modifiers.shift { 10. } else { 1. };
-                dx += if *key == Key::ArrowLeft { -step } else { step };
+                match key {
+                    Key::ArrowLeft => delta.x -= step,
+                    Key::ArrowRight => delta.x += step,
+                    Key::ArrowUp => delta.y -= step,
+                    Key::ArrowDown => delta.y += step,
+                    _ => return true,
+                }
                 return false;
             }
             true
         });
-        dx
+        delta
     })
 }
 
