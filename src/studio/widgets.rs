@@ -47,7 +47,10 @@ impl Editor {
         if !p.clip_rect().intersects(bounds) {
             return;
         }
-        let readings = data.temperatures().map(|v| v.map(|t| t.round() as i32));
+        // Match the displayed zero-decimal text, including exactly half a degree.
+        let readings = data
+            .temperatures()
+            .map(|v| v.map(|t| t.round_ties_even() as i32));
         // Scaling a texture and moving it are free of raster work. Only Pulse
         // needs another sample when all displayed values stay the same.
         if let Some(entry) = self.textures.get_mut(&id) {

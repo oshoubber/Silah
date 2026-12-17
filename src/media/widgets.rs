@@ -236,7 +236,7 @@ pub(crate) fn widget_image(
             ORBIT => orbit(
                 &mut svg,
                 &c,
-                (value.unwrap_or_default().round() / slot.limit as f32).clamp(0., 1.),
+                (value.unwrap_or_default().round_ties_even() / slot.limit as f32).clamp(0., 1.),
                 w.opacity,
             ),
             SPINE => write!(

@@ -46,9 +46,11 @@ pub fn paths(hid: bool) -> Vec<String> {
     }
 }
 pub fn locate<'a>(paths: &'a [String], id: &str) -> Option<&'a str> {
+    let device = format!("#{id}#");
+    let interface = format!("#{id}&");
     paths
         .iter()
-        .find(|p| p.contains(&format!("#{id}#")) || p.contains(&format!("#{id}&")))
+        .find(|p| p.contains(&device) || p.contains(&interface))
         .map(String::as_str)
 }
 
@@ -566,6 +568,15 @@ impl Hid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_matches_exact_device_and_composite_interfaces_only() {
+        let mut paths = vec![format!("usb#{OLED}0#serial"), format!("usb#{OLED}")];
+        assert_eq!(locate(&paths, OLED), None);
+        paths.push(format!("usb#{OLED}&mi_00#serial"));
+        assert_eq!(locate(&paths, OLED), Some(paths[2].as_str()));
+        paths[2] = format!("usb#{OLED}#serial");
+        assert_eq!(locate(&paths, OLED), Some(paths[2].as_str()));
+    }
     #[test]
     fn installation_waits_for_a_slow_reply_and_distinguishes_usb_timeouts() {
         let mut replies = [vec![], vec![0x28, 200], vec![0x2b, 200]].into_iter();

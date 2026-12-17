@@ -18,6 +18,7 @@ use std::{
     os::windows::process::CommandExt,
     process::{Command, Stdio},
 };
+mod cache;
 mod foundation;
 mod legacy;
 mod movie;
@@ -178,10 +179,12 @@ pub fn prepare_stream(
     }
     fs::create_dir_all(dir)?;
     let dest = dir.join(format!("{:x}.h264", key.finalize()));
-    if dest.metadata().is_ok_and(|m| m.len() > 0) {
+    if dest.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+        cache::touch(&dest);
         return Ok(Some(dest));
     }
     movie::encode(scene, &layers, bake, &dest, stop, progress, buffered)?;
+    cache::trim(dir, &dest, 256 * 1024 * 1024);
     Ok(Some(dest))
 }
 
@@ -406,15 +409,12 @@ fn render_layers(
     portrait: bool,
     preview: bool,
 ) -> io::Result<RgbaImage> {
-    let mut img = RgbaImage::from_pixel(
-        if portrait { H } else { W },
-        if portrait { W } else { H },
-        if overlay {
-            Rgba([0; 4])
-        } else {
-            Rgba([0, 0, 0, 255])
-        },
-    );
+    let (width, height) = if portrait { (H, W) } else { (W, H) };
+    let mut img = if overlay {
+        RgbaImage::new(width, height)
+    } else {
+        RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 255]))
+    };
     let blend = |dst: &mut RgbaImage, src: &RgbaImage, x: i64, y: i64| {
         if !portrait {
             return imageops::overlay(dst, src, x, y);
@@ -527,14 +527,22 @@ pub fn encode(scene: &Scene, s: &Snapshot, png: bool) -> io::Result<Vec<u8>> {
     let frame = render(scene, s, png, true)?;
     let mut out = vec![];
     if png {
-        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub)
-            .write_image(&frame, H, W, image::ExtendedColorType::Rgba8)
-            .map_err(io::Error::other)?;
-        if out.len() > LIMIT {
+        // Overlays without a still background are mostly transparent, with repeated RGBA runs.
+        // Keep the same pixels and dimensions while reducing USB payload size.
+        let still = scene.layers.iter().any(|l| l.kind == 7 && !l.animated());
+        let modes = [
+            (CompressionType::Default, FilterType::NoFilter),
+            (CompressionType::Fast, FilterType::Sub),
+            (CompressionType::Default, FilterType::Adaptive),
+        ];
+        for (compression, filter) in modes.into_iter().skip(usize::from(still)) {
             out.clear();
-            PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive)
+            PngEncoder::new_with_quality(&mut out, compression, filter)
                 .write_image(&frame, H, W, image::ExtendedColorType::Rgba8)
                 .map_err(io::Error::other)?;
+            if out.len() <= LIMIT {
+                break;
+            }
         }
     } else {
         let rgb = image::DynamicImage::ImageRgba8(frame).into_rgb8();
@@ -556,6 +564,43 @@ pub fn encode(scene: &Scene, s: &Snapshot, png: bool) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relic_overlay_preserves_every_pixel_with_smaller_transfers() {
+        for layer in [
+            Layer::new_widget(Widget {
+                scale: 2.67,
+                ..Widget::default()
+            }),
+            Layer {
+                kind: 1,
+                ..Default::default()
+            },
+        ] {
+            let scene = Scene {
+                layers: vec![layer],
+                ..Scene::default()
+            };
+            let sample = Snapshot {
+                cpu: Some(65.),
+                liquid: Some(31.),
+                gpu: Some(53.),
+                ..Default::default()
+            };
+            let frame = render(&scene, &sample, true, true).unwrap();
+            let mut previous = vec![];
+            PngEncoder::new_with_quality(&mut previous, CompressionType::Fast, FilterType::Sub)
+                .write_image(&frame, H, W, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            let png = encode(&scene, &sample, true).unwrap();
+            assert!(
+                png.len() < previous.len(),
+                "{} vs {}",
+                png.len(),
+                previous.len()
+            );
+            assert_eq!(image::load_from_memory(&png).unwrap().into_rgba8(), frame);
+        }
+    }
     #[test]
     #[ignore = "requires the pinned optional encoder"]
     fn two_screen_video_cache() {
