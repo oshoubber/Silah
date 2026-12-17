@@ -10,6 +10,19 @@ use std::{io, time::Duration};
 
 const STAGE: &str = "/tmp/ota_v2026091101";
 const PAGE_BYTES: usize = 512;
+const FILE_SIZE: u8 = 0x62;
+
+// The OLED echoes the request timestamp in bytes 2..6. Unlike the path
+// length in the request, the file size in the reply is little-endian.
+fn size_reply(reply: &[u8], stamp: u32) -> io::Result<usize> {
+    if reply.len() != PAGE_BYTES
+        || reply[..2] != [FILE_SIZE, 200]
+        || reply[2..6] != stamp.to_le_bytes()
+    {
+        return Err(error("Invalid or stale OLED file size reply."));
+    }
+    Ok(u32::from_le_bytes(reply[8..12].try_into().unwrap()) as usize)
+}
 
 fn file_header(command: u8, path: &str, len: usize, time: u32) -> [u8; 500] {
     let mut h = [0; 500];
@@ -52,6 +65,7 @@ pub(super) struct Listing {
 pub(super) trait Link {
     fn stop(&self) -> io::Result<()>;
     fn list(&self, dir: &str) -> io::Result<Listing>;
+    fn file_size(&self, path: &str) -> io::Result<usize>;
     fn put(&self, path: &str, data: &[u8]) -> io::Result<()>;
     fn commit(&self) -> io::Result<()>;
     fn restart_screen(&self) -> io::Result<()>;
@@ -66,6 +80,11 @@ impl Link for Usb {
             let p = frame(file_header(0x63, dir, 0, timestamp()), &[])?;
             self.oled_listing_fragment(&p)
         })
+    }
+    fn file_size(&self, path: &str) -> io::Result<usize> {
+        let stamp = timestamp();
+        let request = frame(file_header(FILE_SIZE, path, 0, stamp), &[])?;
+        size_reply(&self.exchange_oled(&request, FILE_SIZE, 2000)?, stamp)
     }
     fn put(&self, path: &str, data: &[u8]) -> io::Result<()> {
         let p = frame(file_header(0x28, path, data.len(), timestamp()), data)?;
@@ -155,7 +174,7 @@ fn wait_for_listing(
     Err(error(failure))
 }
 
-fn confirmed_files(stage: &Listing, parts: &[Part], confirmed_first: Option<&str>) -> bool {
+fn expected_listing(stage: &Listing, parts: &[Part]) -> bool {
     let Some((first, rest)) = parts.split_first() else {
         return false;
     };
@@ -163,11 +182,10 @@ fn confirmed_files(stage: &Listing, parts: &[Part], confirmed_first: Option<&str
         return true;
     }
     // 2026042202 reports whole entries newest first on page one, then padding.
-    // The pinned ZIP needs 550 bytes. Only the first checksum can fall off,
-    // and only if we saw it after its write earlier in THIS transfer.
+    // The pinned ZIP needs 550 bytes. A previous attempt can leave the list
+    // full from the start. Confirm every path separately before committing.
     let used = "result:dir:file:".len() + stage.files.len();
-    confirmed_first == Some(first.name.as_str())
-        && first.name.starts_with("ota_md5_rootfs.squashfs.")
+    first.name.starts_with("ota_md5_rootfs.squashfs.")
         && stage.dirs.is_empty()
         && used <= PAGE_BYTES
         && used + first.name.len() + 1 > PAGE_BYTES
@@ -176,6 +194,29 @@ fn confirmed_files(stage: &Listing, parts: &[Part], confirmed_first: Option<&str
                 .split('/')
                 .eq(rest.iter().rev().map(|p| p.name.as_str()))
         })
+}
+
+fn verify_size(
+    link: &impl Link,
+    path: &str,
+    expected: usize,
+    label: &str,
+    wait: &mut impl FnMut(Duration),
+) -> io::Result<()> {
+    // Separate request timestamps even for adjacent, equal-sized chunks.
+    let mut size = 0;
+    for delay in [3, 250, 250, 250] {
+        wait(Duration::from_millis(delay));
+        size = link
+            .file_size(path)
+            .map_err(|err| error(format!("Couldn’t verify {label} on the OLED. {err}")))?;
+        if size == expected && size != 0 {
+            return Ok(());
+        }
+    }
+    Err(error(format!(
+        "OLED {label} returned {size} of {expected} bytes. Stopped before installation."
+    )))
 }
 
 // Never delete the device's existing application. Stop on any missing
@@ -202,28 +243,33 @@ pub(super) fn transfer(
         |_| true,
         "The OLED didn’t make the update folder available. No firmware parts were sent.",
     )?;
-    let mut confirmed_first = None;
+    verify_size(
+        link,
+        "/tmp/ota_config.in",
+        image.config.len(),
+        "configuration",
+        &mut wait,
+    )?;
     for (i, p) in image.parts.iter().enumerate() {
         progress(format!("Sending file {} of {}", i + 1, image.parts.len()));
         link.put(&format!("{STAGE}/{}", p.name), &p.data)?;
-        if i == 0 && image.parts.len() > 1 {
-            progress("Checking the first checksum file on the OLED…".into());
-            wait_for_listing(
-                link,
-                &mut wait,
-                |stage| contains(&stage.files, &p.name),
-                "The OLED didn’t list the first checksum file. Stopped before installation.",
-            )?;
-            confirmed_first = Some(p.name.as_str());
-        }
     }
     progress("Checking files on the screen…".into());
     wait_for_listing(
         link,
         &mut wait,
-        |stage| confirmed_files(stage, &image.parts, confirmed_first),
-        "The OLED couldn’t confirm the remaining files. Stopped before installation.",
+        |stage| expected_listing(stage, &image.parts),
+        "The OLED update folder has an unexpected file list. Stopped before installation.",
     )?;
+    for (i, p) in image.parts.iter().enumerate() {
+        verify_size(
+            link,
+            &format!("{STAGE}/{}", p.name),
+            p.data.len(),
+            &format!("file {} of {}", i + 1, image.parts.len()),
+            &mut wait,
+        )?;
+    }
     check_tmp(link)?;
     *committed = true;
     progress(format!("Installing {TARGET} on the OLED…"));
@@ -269,6 +315,7 @@ mod tests {
     #[derive(Default)]
     struct Mock {
         log: RefCell<Vec<String>>,
+        queries: RefCell<Vec<String>>,
         fail: &'static str,
         reads: std::cell::Cell<usize>,
     }
@@ -343,6 +390,21 @@ mod tests {
                 ..Default::default()
             })
         }
+        fn file_size(&self, path: &str) -> io::Result<usize> {
+            assert!(self.log.borrow().iter().any(|p| p == path));
+            assert!(!self.log.borrow().iter().any(|p| p == "commit"));
+            let mut queries = self.queries.borrow_mut();
+            queries.push(path.into());
+            match self.fail {
+                "page-unseen" if path.contains("ota_md5_rootfs") => Ok(0),
+                "page-truncated" if path.contains("xImage.0003.") => Ok(1),
+                "page-delayed" if queries.len() == 2 => Ok(0),
+                "size-timeout" => Err(error("timeout")),
+                "size-config" if path == "/tmp/ota_config.in" => Ok(0),
+                _ if path.contains("xImage.0003.") => Ok(2),
+                _ => Ok(1),
+            }
+        }
         fn put(&self, name: &str, _: &[u8]) -> io::Result<()> {
             self.log.borrow_mut().push(name.into());
             if self.fail == "write" {
@@ -363,7 +425,7 @@ mod tests {
         }
     }
     #[test]
-    fn clipped_listing_requires_a_live_first_checksum_and_every_other_file() {
+    fn clipped_listing_requires_every_staged_path_and_size_even_on_retry() {
         let mut names = vec![
             format!("ota_md5_rootfs.squashfs.{}", "a".repeat(32)),
             format!("ota_md5_xImage.{}", "b".repeat(32)),
@@ -380,33 +442,49 @@ mod tests {
             parts: names
                 .into_iter()
                 .map(|name| Part {
+                    data: if name.starts_with("xImage.0003.") {
+                        vec![2, 3]
+                    } else {
+                        vec![2]
+                    },
                     name,
-                    data: vec![2],
                 })
                 .collect(),
         };
-        for mode in ["page-clipped", "page-full", "page-unseen", "page-missing"] {
+        for mode in [
+            "page-clipped",
+            "page-full",
+            "page-delayed",
+            "page-unseen",
+            "page-missing",
+            "page-truncated",
+        ] {
             let mock = Mock {
                 fail: mode,
                 ..Default::default()
             };
             let mut committed = false;
             let result = transfer(&mock, &image, &mut committed, |_| {}, |_| {});
-            let ok = matches!(mode, "page-clipped" | "page-full");
+            let ok = matches!(mode, "page-clipped" | "page-full" | "page-delayed");
             assert_eq!(result.is_ok(), ok, "{mode} {result:?}");
             assert_eq!(committed, ok);
             assert_eq!(mock.log.borrow().iter().any(|s| s == "restart"), ok);
-            if mode == "page-unseen" {
-                assert_eq!(mock.log.borrow().len(), 3);
+            if ok {
+                let queries = mock.queries.borrow();
+                assert_eq!(queries.len(), if mode == "page-delayed" { 14 } else { 13 });
+                assert_eq!(queries[0], "/tmp/ota_config.in");
+                for part in &image.parts {
+                    assert!(queries.contains(&format!("{STAGE}/{}", part.name)));
+                }
+            } else {
+                assert!(!mock.log.borrow().iter().any(|s| s == "commit"));
             }
             if mode == "page-clipped" {
                 let mut stage = mock.list(STAGE).unwrap();
                 assert_eq!("result:dir:file:".len() + stage.files.len(), 493);
-                assert!(!confirmed_files(&stage, &image.parts, None));
-                let first = Some(image.parts[0].name.as_str());
-                assert!(confirmed_files(&stage, &image.parts, first));
+                assert!(expected_listing(&stage, &image.parts));
                 stage.files.push_str("other/");
-                assert!(!confirmed_files(&stage, &image.parts, first));
+                assert!(!expected_listing(&stage, &image.parts));
             }
         }
     }
@@ -424,6 +502,8 @@ mod tests {
             "stale",
             "legacy",
             "write",
+            "size-timeout",
+            "size-config",
             "no-folder",
             "invalid",
             "partial",
@@ -446,6 +526,13 @@ mod tests {
             assert_eq!(started, success || matches!(fail, "commit" | "timeout"));
             assert!(log.iter().filter(|s| s.ends_with("ota_config.in")).count() <= 1);
             assert!(log.iter().filter(|s| s.ends_with("part-1")).count() <= 1);
+            if matches!(fail, "size-timeout" | "size-config") {
+                assert_eq!(log.len(), 2);
+                assert_eq!(
+                    m.queries.borrow().len(),
+                    if fail == "size-timeout" { 1 } else { 4 }
+                );
+            }
             if matches!(fail, "no-folder" | "invalid" | "partial" | "pending") {
                 assert_eq!(log.len(), 2);
                 assert_eq!(
@@ -469,6 +556,24 @@ mod tests {
                 assert_eq!(log.len(), 1)
             }
         }
+    }
+    #[test]
+    fn file_size_requires_a_complete_success_reply_for_this_request() {
+        let mut bytes = [0; PAGE_BYTES];
+        bytes[..12].copy_from_slice(&[0x62, 200, 0xea, 0x25, 0x80, 0x0a, 0, 0, 132, 0, 0, 0]);
+        let stamp = 0x0a8025ea;
+        assert_eq!(size_reply(&bytes, stamp).unwrap(), 132);
+        bytes[8..12].copy_from_slice(&1_048_576u32.to_le_bytes());
+        assert_eq!(size_reply(&bytes, stamp).unwrap(), 1_048_576);
+        assert!(size_reply(&bytes, stamp + 1).is_err());
+        for len in [0, 11, 12, 511] {
+            assert!(size_reply(&bytes[..len], stamp).is_err());
+        }
+        bytes[0] = 0x28;
+        assert!(size_reply(&bytes, stamp).is_err());
+        bytes[0] = FILE_SIZE;
+        bytes[1] = 0;
+        assert!(size_reply(&bytes, stamp).is_err());
     }
     #[test]
     fn names_require_full_tokens_even_in_padded_replies() {
