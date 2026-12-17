@@ -39,6 +39,7 @@ pub struct App {
     updates: Option<Receiver<runtime::Update>>,
     updater: updates::Editor,
     firmware: crate::oled::firmware::View,
+    firmware_warning: bool,
     tray: Option<Tray>,
     panel: bool,
     focus_on_show: bool,
@@ -293,6 +294,7 @@ impl App {
             startup: None,
             setup_pending: false,
             firmware: Default::default(),
+            firmware_warning: false,
             setup_message: String::new(),
             capture,
             step: 0,
@@ -758,7 +760,11 @@ impl App {
         if self.capture.is_some() && self.tab == 4 && self.step < 1000 {
             raw.events.push(Event::PointerMoved(pos2(73., 293.)));
         }
-        if self.confirm || self.capture.is_none() || self.step != 1000 && self.step != 1001 {
+        if self.confirm
+            || self.firmware_warning
+            || self.capture.is_none()
+            || self.step != 1000 && self.step != 1001
+        {
             return;
         }
         let next = self.tab + 1;
@@ -788,6 +794,8 @@ impl App {
         if self.step == 5 {
             let name = if self.confirm {
                 "TakeControl"
+            } else if self.firmware_warning {
+                "FirmwareWarning"
             } else if self.tab == 3 && self.studio.widget_modal_open() {
                 "Widgets"
             } else {
@@ -815,6 +823,15 @@ impl App {
             return;
         }
         if self.step == 1000 && self.tab == 4 {
+            if !self.firmware_warning && std::env::var_os("SILAH_CAPTURE_FIRMWARE").is_some() {
+                self.firmware = crate::oled::firmware::View::Ready(2026042202);
+                self.firmware_warning = true;
+                self.since = Instant::now();
+                self.step = 0;
+                ctx.request_repaint();
+                return;
+            }
+            self.firmware_warning = false;
             self.go(0);
             self.confirm = true;
             self.step = 0;
@@ -940,6 +957,7 @@ impl eframe::App for App {
         }
         if (self.armed || self.demo)
             && !self.confirm
+            && !self.firmware_warning
             && !self.updater.open()
             && !self.presets.open
             && !self.studio.widget_modal_open()
@@ -948,6 +966,7 @@ impl eframe::App for App {
             self.save_changes(ctx);
         }
         if !self.confirm
+            && !self.firmware_warning
             && !self.updater.open()
             && !self.studio.widget_modal_open()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
@@ -966,6 +985,7 @@ impl eframe::App for App {
         shell::pointer::update(&ctx);
         shell::set_caption_state(
             self.confirm
+                || self.firmware_warning
                 || self.updater.open()
                 || self.presets.open
                 || self.studio.widget_modal_open(),
@@ -976,7 +996,7 @@ impl eframe::App for App {
             let radius = shell::corner_radius(&ctx);
             crate::glass::advance(ui, shell::window());
             pane(ui, r, radius, -1.);
-            if self.updater.open() {
+            if self.updater.open() || self.firmware_warning {
                 ui.disable();
             }
             self.chrome(ui, r);
@@ -1055,7 +1075,10 @@ impl eframe::App for App {
             }
         });
         if self.updater.open() {
+            self.firmware_warning = false;
             self.update_modal(&ctx);
+        } else if self.firmware_warning && self.confirm_firmware(&ctx) && self.armed && !self.demo {
+            self.request_firmware(crate::oled::firmware::Command::Install);
         }
         if self.panel && !self.updater.ready {
             self.updater.ready = true;
@@ -1316,6 +1339,86 @@ mod ui_tests {
             p.app.cfg.profiles.push(quiet);
             p.app.saved = p.app.cfg.clone();
             p
+        }
+    }
+    #[test]
+    fn firmware_requires_a_second_explicit_click_and_cancels_safely() {
+        use crate::oled::firmware::View;
+        for (scale, action) in [
+            (1., "Escape"),
+            (1.25, "Backdrop"),
+            (1.5, "Cancel"),
+            (1., "Install anyway"),
+        ] {
+            let mut p = Preview::new();
+            p.app.firmware = View::Ready(2026042202);
+            let mut frame = |events| {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(990., 535.))),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut install = false;
+                let mut out = p.ctx.run_ui(input, |ui| {
+                    CentralPanel::no_frame().show(ui, |ui| {
+                        if p.app.firmware_warning {
+                            ui.disable()
+                        }
+                        p.app.oled_firmware(ui);
+                    });
+                    if p.app.firmware_warning {
+                        install |= p.app.confirm_firmware(ui.ctx());
+                    }
+                });
+                let labels = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) => {
+                            Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                        }
+                        _ => None,
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                out.textures_delta.clear();
+                (install, p.app.firmware_warning, labels)
+            };
+            let click = |pos| {
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                vec![Event::PointerMoved(pos), button(true), button(false)]
+            };
+            frame(vec![]);
+            let opener = frame(vec![]).2["Install firmware…"];
+            let (install, open, _) = frame(click(opener));
+            assert!(open && !install);
+            frame(vec![]);
+            let (install, open, labels) = frame(vec![]);
+            assert!(open && !install && labels.contains_key("OLED firmware warning"));
+            let event = match action {
+                "Escape" => vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                "Backdrop" => click(pos2(20., 480.)),
+                name => click(labels[name]),
+            };
+            let (install, open, _) = frame(event);
+            assert!(!open, "{action}");
+            assert_eq!(install, action == "Install anyway");
+            assert_eq!(p.app.firmware, View::Ready(2026042202));
         }
     }
     #[test]

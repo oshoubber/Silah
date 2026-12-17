@@ -174,9 +174,93 @@ impl App {
         (apply, cancel)
     }
     pub(super) fn confirm_control(&mut self, ctx: &Context) {
+        if let Some(apply) = Self::confirmation(ctx, Id::unique("take-control"), |ui| {
+            self.confirm_content(ui)
+        }) {
+            self.confirm = false;
+            if apply && self.commit(ctx, &self.cfg.clone(), Commit::Activate) {
+                self.status.flash("Hardware control enabled");
+            }
+        }
+    }
+
+    pub(super) fn confirm_firmware(&mut self, ctx: &Context) -> bool {
+        use crate::oled::firmware::{TARGET, View};
+        let View::Ready(current) = self.firmware else {
+            self.firmware_warning = false;
+            return false;
+        };
+        let decision = Self::confirmation(ctx, Id::unique("firmware-warning"), |ui| {
+            ui.set_width(428.);
+            ui.spacing_mut().item_spacing.y = 0.;
+            let red = Color32::from_rgb(255, 124, 125);
+            ui.label(
+                RichText::new("OLED firmware warning")
+                    .font(bold(22.))
+                    .color(red),
+            );
+            ui.add_space(7.);
+            sub(
+                ui,
+                format!("HydroShift II OLED Curved   ·   {current}  →  {TARGET}"),
+            );
+            ui.add_space(19.);
+            ui.label(RichText::new("This update is highly experimental. It could damage or permanently disable your OLED screen.").font(bold(16.)).color(TEXT));
+            ui.add_space(12.);
+            ui.label(RichText::new("Continue only if you understand and accept the risk. Keep power and USB connected until the update finishes.").size(15.).color(DIM));
+            ui.add_space(24.);
+            let mut accept = false;
+            let mut cancel = false;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let backing = ui.painter().add(Shape::Noop);
+                let install = ui
+                    .add(
+                        Button::new(
+                            RichText::new("Install anyway")
+                                .font(bold(15.))
+                                .color(Color32::WHITE),
+                        )
+                        .min_size(vec2(156., 43.))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                let hot = hover(ui, &install);
+                let down = motion(
+                    ui,
+                    install.id.with("press"),
+                    install.is_pointer_button_down_on(),
+                );
+                let fill = Color32::from_rgb(182, 40, 56)
+                    .lerp_to_gamma(Color32::from_rgb(206, 50, 63), hot)
+                    .lerp_to_gamma(Color32::from_rgb(145, 26, 44), down);
+                ui.painter().set(
+                    backing,
+                    epaint::RectShape::new(
+                        install.rect,
+                        12,
+                        fill,
+                        (1., red.lerp_to_gamma(TEXT, hot)),
+                        StrokeKind::Inside,
+                    ),
+                );
+                accept = install.clicked();
+                cancel = button(ui, "Cancel").clicked();
+            });
+            (accept, cancel)
+        });
+        self.firmware_warning = decision.is_none();
+        decision == Some(true)
+    }
+
+    fn confirmation(
+        ctx: &Context,
+        id: Id,
+        content: impl FnOnce(&mut Ui) -> (bool, bool),
+    ) -> Option<bool> {
         let mut cancel = false;
         let mut apply = false;
-        let modal = Modal::new(Id::unique("take-control"))
+        let modal = Modal::new(id)
             .backdrop_color(Color32::TRANSPARENT)
             .frame(Frame::NONE)
             .show(ctx, |ui| {
@@ -199,16 +283,15 @@ impl App {
                         color: Color32::from_black_alpha(136),
                     })
                     .show(ui, |ui| {
-                        (apply, cancel) = self.confirm_content(ui);
+                        (apply, cancel) = content(ui);
                     });
             });
         if modal.should_close() || cancel {
-            self.confirm = false;
+            Some(false)
         } else if apply {
-            self.confirm = false;
-            if self.commit(ctx, &self.cfg.clone(), Commit::Activate) {
-                self.status.flash("Hardware control enabled");
-            }
+            Some(true)
+        } else {
+            None
         }
     }
 }

@@ -17,12 +17,12 @@ impl App {
                 ui.colored_label(MINT, format!("Verified ZIP   ·   {current}  →  {TARGET}"));
                 sub(
                     ui,
-                    "Experimental update. The OLED will restart. Losing power or USB during installation could disable the screen.",
+                    "Experimental update. Review the risks before installing.",
                 );
                 ui.add_space(6.);
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, "Install firmware").clicked() {
-                        command = Some(Command::Install)
+                    if primary(ui, "Install firmware…").clicked() {
+                        self.firmware_warning = true;
                     }
                     if button(ui, "Cancel").clicked() {
                         command = Some(Command::Cancel)
@@ -52,9 +52,12 @@ impl App {
             }
         }
         if let Some(cmd) = command {
-            runtime::request(Request::Display(Action::Firmware(cmd)));
-            self.firmware = View::Busy("Waiting for the display…".into());
+            self.request_firmware(cmd);
         }
+    }
+    pub(super) fn request_firmware(&mut self, cmd: crate::oled::firmware::Command) {
+        runtime::request(Request::Display(Action::Firmware(cmd)));
+        self.firmware = crate::oled::firmware::View::Busy("Waiting for the display…".into());
     }
     fn sensor_setup(&mut self, ui: &mut Ui, upgrade: bool) {
         if self.setup_pending {

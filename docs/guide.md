@@ -110,7 +110,9 @@ Silah checks the screen’s queue after each video block. If the connection drop
 
 In **Settings → OLED firmware**, choose **Check firmware ZIP**. Silah verifies the original [Lian Li HydroShift II OLED Curved screen ZIP](https://lian-li.com/l-connect3/l3_update_manually/) and reads the connected screen’s version. Checking alone never starts an installation. This build supports only `2026042202` → `2026091101`. It requires a single responsive screen and will stop if an existing system application needs removal.
 
-**Install firmware** pauses playback and starts an experimental update of the OLED only. Physical installation has yet to be verified. Keep power and USB connected throughout. If the result is uncertain, keep power connected and use **Check firmware ZIP** again to read the version. Avoid repeating the installation. If Windows cannot identify the OLED, see [Lian Li’s troubleshooting guide](https://lian-li.com/faq/hydroshift-ii-oled-curved/).
+**Install firmware…** opens a warning. Choose **Cancel** or press Escape to leave the screen unchanged. Only the red **Install anyway** button pauses playback and starts the update.
+
+This update is highly experimental and could permanently disable the OLED. Physical installation has yet to be verified. Keep power and USB connected throughout. If the result is uncertain, keep power connected and use **Check firmware ZIP** again to read the version. Avoid repeating the installation. If Windows cannot identify the OLED, see [Lian Li’s troubleshooting guide](https://lian-li.com/faq/hydroshift-ii-oled-curved/).
 
 ## Profiles
 

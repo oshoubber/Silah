@@ -151,7 +151,7 @@ impl Usb {
     }
     pub fn exchange(&self, bytes: &[u8], expected: u8, ms: u32) -> Option<Vec<u8>> {
         self.write(bytes, ms).ok()?;
-        matching_reply(expected, ms, Device::Controller, |remaining| {
+        matching_reply(Reply::Controller(expected), ms, |remaining| {
             self.read(remaining)
         })
         .ok()
@@ -159,27 +159,27 @@ impl Usb {
     pub fn exchange_oled(&self, bytes: &[u8], expected: u8, ms: u32) -> io::Result<Vec<u8>> {
         self.write(bytes, ms)
             .map_err(|e| io::Error::new(e.kind(), format!("USB write failed ({e})")))?;
-        matching_reply(expected, ms, Device::Oled, |remaining| self.read(remaining))
+        matching_reply(Reply::Oled(expected), ms, |remaining| self.read(remaining))
     }
     // Directory replies are text fragments, not command acknowledgements.
     pub fn oled_listing_fragment(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
         self.write(bytes, 2000)?;
-        self.read(300)
+        matching_reply(Reply::Listing, 300, |remaining| self.read(remaining))
     }
     pub fn oled_restart(&self, bytes: &[u8]) -> io::Result<()> {
         self.write(bytes, 2000)
     }
 }
 
-enum Device {
-    Controller,
-    Oled,
+enum Reply {
+    Controller(u8),
+    Oled(u8),
+    Listing,
 }
 
 fn matching_reply(
-    expected: u8,
+    expected: Reply,
     ms: u32,
-    device: Device,
     mut read: impl FnMut(u32) -> io::Result<Vec<u8>>,
 ) -> io::Result<Vec<u8>> {
     let start = Instant::now();
@@ -191,11 +191,10 @@ fn matching_reply(
             break io::Error::from(io::ErrorKind::TimedOut);
         }
         match read(remaining) {
-            Ok(reply) if reply.first() == Some(&expected) => return Ok(reply),
             Ok(reply) if reply.is_empty() => {
                 // The OLED can return zero-length terminators between replies.
                 // Preserve the existing fail-fast path for cooling controllers.
-                if matches!(device, Device::Controller) {
+                if matches!(expected, Reply::Controller(_)) {
                     break io::ErrorKind::UnexpectedEof.into();
                 }
                 consecutive_empty += 1;
@@ -204,6 +203,15 @@ fn matching_reply(
                 }
             }
             Ok(reply) => {
+                match expected {
+                    // A zero-byte USB terminator is not a page. A full page
+                    // of padding is, and must advance the listing cursor.
+                    Reply::Listing => return Ok(reply),
+                    Reply::Oled(code) | Reply::Controller(code) if reply[0] == code => {
+                        return Ok(reply);
+                    }
+                    _ => {}
+                }
                 consecutive_empty = 0;
                 last = reply.first().copied();
             }
@@ -528,13 +536,24 @@ impl Hid {
 mod tests {
     use super::*;
     #[test]
+    fn listing_skips_usb_terminators_but_counts_padded_pages() {
+        let mut data = b"result:dir:file:".to_vec();
+        data.resize(512, 0);
+        let mut replies = [vec![], data.clone(), vec![], vec![0; 512]].into_iter();
+        for expected in [data, vec![0; 512]] {
+            let page =
+                matching_reply(Reply::Listing, 300, |_| Ok(replies.next().unwrap())).unwrap();
+            assert_eq!(page, expected);
+        }
+        assert_eq!(replies.len(), 0);
+    }
+    #[test]
     fn oled_skips_empty_transfers_before_and_after_a_delayed_stop() {
         for expected in [0x34, 0x67, 0x79] {
             let mut replies = [vec![], vec![0x7b], vec![], vec![expected, 2]].into_iter();
-            let reply = matching_reply(expected, 2000, Device::Oled, |_| {
-                Ok(replies.next().unwrap())
-            })
-            .unwrap();
+            let reply =
+                matching_reply(Reply::Oled(expected), 2000, |_| Ok(replies.next().unwrap()))
+                    .unwrap();
             assert_eq!(reply, [expected, 2]);
             assert!(replies.next().is_none());
         }
@@ -542,7 +561,7 @@ mod tests {
     #[test]
     fn empty_transfers_do_not_extend_oled_deadline_or_delay_cooling() {
         let mut stop = Some(vec![0x7b]);
-        let err = matching_reply(0x34, 20, Device::Oled, |_| {
+        let err = matching_reply(Reply::Oled(0x34), 20, |_| {
             Ok(stop.take().unwrap_or_default())
         })
         .unwrap_err();
@@ -550,7 +569,7 @@ mod tests {
         assert!(err.to_string().contains("0x7B"));
 
         let mut replies = [vec![], vec![0x60, 32, 1]].into_iter();
-        let err = matching_reply(0x60, 550, Device::Controller, |_| {
+        let err = matching_reply(Reply::Controller(0x60), 550, |_| {
             Ok(replies.next().unwrap())
         })
         .unwrap_err();
@@ -561,7 +580,7 @@ mod tests {
     fn delayed_ack_is_not_mistaken_for_another_command() {
         let mut replies = [Ok(vec![0x7b]), Ok(vec![0x34, 1])].into_iter();
         assert_eq!(
-            matching_reply(0x34, 2000, Device::Oled, |_| replies.next().unwrap()).unwrap(),
+            matching_reply(Reply::Oled(0x34), 2000, |_| replies.next().unwrap()).unwrap(),
             [0x34, 1]
         );
         let mut replies = [
@@ -570,8 +589,7 @@ mod tests {
             Err(io::Error::from_raw_os_error(121)),
         ]
         .into_iter();
-        let err =
-            matching_reply(0x34, 2000, Device::Oled, |_| replies.next().unwrap()).unwrap_err();
+        let err = matching_reply(Reply::Oled(0x34), 2000, |_| replies.next().unwrap()).unwrap_err();
         assert!(err.to_string().contains("0x7B") && err.to_string().contains("121"));
     }
     #[test]

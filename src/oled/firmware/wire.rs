@@ -52,18 +52,10 @@ impl Link for Usb {
         send(self, 0x7b, 0, &[]).map(drop)
     }
     fn list(&self, dir: &str) -> io::Result<String> {
-        // The screen pages directory listings over 20 requests. Some pages
-        // have no data. Missing evidence must never authorize a commit.
-        let mut bytes = Vec::new();
-        for _ in 0..20 {
+        read_listing(dir, || {
             let p = frame(file_header(0x63, dir, 0, timestamp()), &[])?;
-            let page = self.oled_listing_fragment(&p)?;
-            bytes.extend(page);
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        text.split_once("file:")
-            .map(|(_, s)| s.to_string())
-            .ok_or_else(|| error("The screen did not return a file list."))
+            self.oled_listing_fragment(&p)
+        })
     }
     fn put(&self, path: &str, data: &[u8]) -> io::Result<()> {
         let p = frame(file_header(0x28, path, data.len(), timestamp()), data)?;
@@ -75,6 +67,31 @@ impl Link for Usb {
     fn restart_screen(&self) -> io::Result<()> {
         self.oled_restart(&packet(0x0b, 0, &[], false, 0)?)
     }
+}
+
+fn read_listing(
+    dir: &str,
+    mut next_page: impl FnMut() -> io::Result<Vec<u8>>,
+) -> io::Result<String> {
+    // Drain all 20 pages even when the first contains a complete list.
+    // Otherwise the next directory can receive padding from this request.
+    let mut bytes = Vec::with_capacity(20 * 512);
+    for index in 1..=20 {
+        let page =
+            next_page().map_err(|e| error(format!("Couldn’t read {dir} page {index}. {e}")))?;
+        if page.len() != 512 {
+            return Err(error(format!(
+                "Incomplete OLED listing for {dir} on page {index}."
+            )));
+        }
+        bytes.extend(page);
+    }
+    let text = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.strip_prefix("result:dir:"))
+        .and_then(|s| s.split_once("file:"))
+        .ok_or_else(|| error(format!("The OLED returned an invalid file list for {dir}.")))?;
+    Ok(text.1.trim_end_matches('\0').to_owned())
 }
 
 fn contains(list: &str, name: &str) -> bool {
@@ -140,6 +157,27 @@ mod tests {
     use super::super::package::Part;
     use super::*;
     use std::cell::RefCell;
+    #[test]
+    fn consecutive_directory_reads_consume_all_padding_and_require_valid_lists() {
+        let mut pages = (0..40).map(|i| {
+            let mut page = match i {
+                0 => b"result:dir:file:".to_vec(),
+                20 => b"result:dir:file:version/app.cfg/boot.h264/boot.sign/fb.cfg/".to_vec(),
+                _ => vec![],
+            };
+            page.resize(512, 0);
+            page
+        });
+        let mut read = || Ok(pages.next().unwrap());
+        assert_eq!(read_listing("/tmp", &mut read).unwrap(), "");
+        let files = read_listing("/usr/data", &mut read).unwrap();
+        assert!(contains(&files, "boot.h264"));
+        assert_eq!(pages.len(), 0);
+        for len in [0, 32, 512] {
+            let err = read_listing(STAGE, || Ok(vec![0; len])).unwrap_err();
+            assert!(err.to_string().contains(STAGE));
+        }
+    }
     #[derive(Default)]
     struct Mock {
         log: RefCell<Vec<String>>,
