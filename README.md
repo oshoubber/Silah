@@ -18,6 +18,10 @@ Control the **Lian Li HydroShift II OLED Curved** on Windows 11. Tune your fans 
 | :---: | :---: | :---: |
 | [![Pump curve based on coolant temperature](docs/screenshots/cooling.png)](docs/screenshots/cooling.png) | [![Rainbow lighting preview](docs/screenshots/lighting.png)](docs/screenshots/lighting.png) | [![OLED layout with temperature overlays](docs/screenshots/display.png)](docs/screenshots/display.png) |
 
+## Limitations
+
+**Motherboard-connected P28 fans** currently work only on the **Gigabyte X870E AORUS MASTER** (IT8696E). Silah’s [P28 fan controls](docs/guide.md#p28-fans) are hardcoded to `SYS_FAN1` and `SYS_FAN3`. Use **Identify** to check which fans each header controls. P28 USB receivers work independently.
+
 ## Performance by design
 
 | Windows x64 | EXE | ZIP | Tray RAM | Tray CPU |
