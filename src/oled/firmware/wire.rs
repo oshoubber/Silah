@@ -9,6 +9,7 @@ use crate::{
 use std::{io, time::Duration};
 
 const STAGE: &str = "/tmp/ota_v2026091101";
+const PAGE_BYTES: usize = 512;
 
 fn file_header(command: u8, path: &str, len: usize, time: u32) -> [u8; 500] {
     let mut h = [0; 500];
@@ -84,11 +85,11 @@ fn read_listing(
 ) -> io::Result<Listing> {
     // Drain all 20 pages even when the first contains a complete list.
     // Otherwise the next directory can receive padding from this request.
-    let mut bytes = Vec::with_capacity(20 * 512);
+    let mut bytes = Vec::with_capacity(20 * PAGE_BYTES);
     for index in 1..=20 {
         let page =
             next_page().map_err(|e| error(format!("Couldn’t read {dir} page {index}. {e}")))?;
-        if page.len() != 512 {
+        if page.len() != PAGE_BYTES {
             return Err(error(format!(
                 "Incomplete OLED listing for {dir} on page {index}."
             )));
@@ -128,10 +129,11 @@ fn check_tmp(link: &impl Link) -> io::Result<Listing> {
 
 // A write acknowledgement can precede directory creation and file visibility.
 // Retry only complete listing reads. Never retry a partial USB exchange or a write.
-fn wait_for_files(
+fn wait_for_listing(
     link: &impl Link,
-    expected: &[Part],
     wait: &mut impl FnMut(Duration),
+    confirmed: impl Fn(&Listing) -> bool,
+    failure: &str,
 ) -> io::Result<()> {
     let check = || -> io::Result<bool> {
         let tmp = check_tmp(link)?;
@@ -139,10 +141,7 @@ fn wait_for_files(
         {
             return Ok(false);
         }
-        let stage = link.list(STAGE)?;
-        Ok(expected
-            .iter()
-            .all(|part| contains(&stage.files, &part.name)))
+        Ok(confirmed(&link.list(STAGE)?))
     };
     for attempt in 1..=12 {
         wait(Duration::from_millis(250));
@@ -153,11 +152,30 @@ fn wait_for_files(
             Err(e) => return Err(e),
         }
     }
-    Err(error(if expected.is_empty() {
-        "The OLED didn’t make the update folder available. No firmware parts were sent."
-    } else {
-        "The OLED couldn’t confirm all files. Firmware installation was not started."
-    }))
+    Err(error(failure))
+}
+
+fn confirmed_files(stage: &Listing, parts: &[Part], confirmed_first: Option<&str>) -> bool {
+    let Some((first, rest)) = parts.split_first() else {
+        return false;
+    };
+    if parts.iter().all(|p| contains(&stage.files, &p.name)) {
+        return true;
+    }
+    // 2026042202 reports whole entries newest first on page one, then padding.
+    // The pinned ZIP needs 550 bytes. Only the first checksum can fall off,
+    // and only if we saw it after its write earlier in THIS transfer.
+    let used = "result:dir:file:".len() + stage.files.len();
+    confirmed_first == Some(first.name.as_str())
+        && first.name.starts_with("ota_md5_rootfs.squashfs.")
+        && stage.dirs.is_empty()
+        && used <= PAGE_BYTES
+        && used + first.name.len() + 1 > PAGE_BYTES
+        && stage.files.strip_suffix('/').is_some_and(|files| {
+            files
+                .split('/')
+                .eq(rest.iter().rev().map(|p| p.name.as_str()))
+        })
 }
 
 // Never delete the device's existing application. Stop on any missing
@@ -178,13 +196,34 @@ pub(super) fn transfer(
     }
     link.put("/tmp/ota_config.in", &image.config)?;
     progress("Waiting for the OLED update folder…".into());
-    wait_for_files(link, &[], &mut wait)?;
+    wait_for_listing(
+        link,
+        &mut wait,
+        |_| true,
+        "The OLED didn’t make the update folder available. No firmware parts were sent.",
+    )?;
+    let mut confirmed_first = None;
     for (i, p) in image.parts.iter().enumerate() {
         progress(format!("Sending file {} of {}", i + 1, image.parts.len()));
         link.put(&format!("{STAGE}/{}", p.name), &p.data)?;
+        if i == 0 && image.parts.len() > 1 {
+            progress("Checking the first checksum file on the OLED…".into());
+            wait_for_listing(
+                link,
+                &mut wait,
+                |stage| contains(&stage.files, &p.name),
+                "The OLED didn’t list the first checksum file. Stopped before installation.",
+            )?;
+            confirmed_first = Some(p.name.as_str());
+        }
     }
     progress("Checking files on the screen…".into());
-    wait_for_files(link, &image.parts, &mut wait)?;
+    wait_for_listing(
+        link,
+        &mut wait,
+        |stage| confirmed_files(stage, &image.parts, confirmed_first),
+        "The OLED couldn’t confirm the remaining files. Stopped before installation.",
+    )?;
     check_tmp(link)?;
     *committed = true;
     progress(format!("Installing {TARGET} on the OLED…"));
@@ -263,6 +302,28 @@ mod tests {
                 if self.fail == "invalid" || self.fail == "late" && self.reads.get() == 2 {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
+                if self.fail.starts_with("page-") {
+                    let mut files = String::new();
+                    for path in log.iter().rev().filter(|s| s.starts_with(STAGE)) {
+                        let name = path.rsplit('/').next().unwrap();
+                        if (self.fail == "page-unseen" && name.starts_with("ota_md5_rootfs"))
+                            || (self.fail == "page-missing" && name == "ota_update.in")
+                        {
+                            continue;
+                        }
+                        if self.fail != "page-full"
+                            && "result:dir:file:".len() + files.len() + name.len() + 1 > PAGE_BYTES
+                        {
+                            break;
+                        }
+                        files.push_str(name);
+                        files.push('/');
+                    }
+                    return Ok(Listing {
+                        files,
+                        ..Default::default()
+                    });
+                }
             }
             let files = match d {
                 "/tmp"
@@ -301,6 +362,55 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn clipped_listing_requires_a_live_first_checksum_and_every_other_file() {
+        let mut names = vec![
+            format!("ota_md5_rootfs.squashfs.{}", "a".repeat(32)),
+            format!("ota_md5_xImage.{}", "b".repeat(32)),
+            "ota_update.in".into(),
+            format!("ota_v{TARGET}.ok"),
+        ];
+        for stem in ["rootfs.squashfs", "xImage"] {
+            for i in 0..4 {
+                names.push(format!("{stem}.{i:04}.{}", "c".repeat(32)));
+            }
+        }
+        let image = Package {
+            config: vec![1],
+            parts: names
+                .into_iter()
+                .map(|name| Part {
+                    name,
+                    data: vec![2],
+                })
+                .collect(),
+        };
+        for mode in ["page-clipped", "page-full", "page-unseen", "page-missing"] {
+            let mock = Mock {
+                fail: mode,
+                ..Default::default()
+            };
+            let mut committed = false;
+            let result = transfer(&mock, &image, &mut committed, |_| {}, |_| {});
+            let ok = matches!(mode, "page-clipped" | "page-full");
+            assert_eq!(result.is_ok(), ok, "{mode} {result:?}");
+            assert_eq!(committed, ok);
+            assert_eq!(mock.log.borrow().iter().any(|s| s == "restart"), ok);
+            if mode == "page-unseen" {
+                assert_eq!(mock.log.borrow().len(), 3);
+            }
+            if mode == "page-clipped" {
+                let mut stage = mock.list(STAGE).unwrap();
+                assert_eq!("result:dir:file:".len() + stage.files.len(), 493);
+                assert!(!confirmed_files(&stage, &image.parts, None));
+                let first = Some(image.parts[0].name.as_str());
+                assert!(confirmed_files(&stage, &image.parts, first));
+                stage.files.push_str("other/");
+                assert!(!confirmed_files(&stage, &image.parts, first));
+            }
+        }
+    }
+
     #[test]
     fn only_a_complete_confirmed_update_reboots() {
         let image = Package {
