@@ -31,11 +31,14 @@ pub struct Controller {
     pub snap: Arc<Mutex<Snapshot>>,
     join: Option<thread::JoinHandle<()>>,
 }
-// Divide the configured control interval into evenly spaced dashboard reads.
+// Keep chart motion in step with the evenly spaced dashboard reads.
+pub(crate) fn dashboard_interval(interval: Duration) -> Duration {
+    let divisions = ((interval.as_millis() + 375) / 750).max(1) as u32;
+    interval / divisions
+}
 // Snap to the next full poll when a delayed read would land too close to it.
 fn next_read(now: Instant, poll: Instant, interval: Duration) -> Instant {
-    let divisions = ((interval.as_millis() + 375) / 750).max(1) as u32;
-    let next = now + interval / divisions;
+    let next = now + dashboard_interval(interval);
     if poll.saturating_duration_since(next) < Duration::from_millis(375) {
         poll
     } else {

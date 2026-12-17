@@ -61,7 +61,7 @@ Compare the output of `Get-FileHash dist/Silah.exe` and `Get-FileHash target/por
 
 The controller, editor and optional NVIDIA temperature reader run as separate processes. Only the editor creates an OpenGL context. It communicates with the controller through inherited pipes. Closing the editor lets Windows release the graphics context while the controller continues cooling and display transfers.
 
-The dashboard keeps 40 readings per sensor. While visible, it requests additional samples between control updates. The foreground editor computes one shared 384 × 248 flow texture per refresh. The animation pauses when the editor loses focus, is minimized or Windows animations are disabled.
+The dashboard shows the latest 40 readings per sensor. Once a chart fills, older readings scroll left while the newest point stays on the right. While visible, the dashboard requests additional samples between control updates. The foreground editor computes one shared 384 × 248 flow texture per refresh. The animation pauses when the editor loses focus, is minimized or Windows animations are disabled.
 
 The optional sensor service publishes CPU temperature and, on separate demand, a timestamped read-only tachometer sample in volatile registry values. Only named motherboard headers with live readings appear in the editor when direct control is off. Silah rejects readings older than 1.8 seconds. The service releases the sensor about 13 seconds after its last request. The optional P28 group uses a separate, expiring request from the installing account for IT8696E channels 1 and 3. The service verifies speed commands by reading the hardware mode and duty back.
 

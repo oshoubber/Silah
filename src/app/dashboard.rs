@@ -1,32 +1,29 @@
 use super::*;
 use crate::hardware;
+use std::collections::VecDeque;
 
 const SLOTS: usize = 40;
-// The range spans the last 40 samples. Drawing and hit testing share the
-// shorter, current sweep so old readings cannot appear ahead of the dot.
+// One extra reading lets the oldest segment slide off the left edge.
+// Low/high always cover just the most recent SLOTS readings.
 #[derive(Default)]
 pub(super) struct History {
-    slots: Vec<[Option<f32>; 4]>,
-    head: usize,
+    slots: VecDeque<[Option<f32>; 4]>,
     axes: [Option<(f32, f32)>; 4],
     moving_tip: bool,
 }
 impl History {
     fn get(&self, slot: usize, i: usize) -> Option<f32> {
-        if slot > self.head {
-            return None;
-        }
         self.slots.get(slot)?[i]
     }
     fn range(&self, i: usize) -> Option<(f32, f32)> {
-        let mut values = self.slots.iter().filter_map(|v| v[i]);
+        let mut values = self.slots.iter().rev().take(SLOTS).filter_map(|v| v[i]);
         let v = values.next()?;
         Some(values.fold((v, v), |(lo, hi), n| (lo.min(n), hi.max(n))))
     }
-    fn point(&self, slot: usize, i: usize, b: Rect) -> Option<Pos2> {
+    fn point(&self, slot: usize, i: usize, b: Rect, shift: f32) -> Option<Pos2> {
         let (lo, hi) = self.axes[i]?;
         Some(pos2(
-            b.left() + b.width() * slot as f32 / (SLOTS - 1) as f32,
+            b.left() + b.width() * (slot as f32 - shift) / (SLOTS - 1) as f32,
             remap_clamp(self.get(slot, i)?, lo..=hi, b.bottom()..=b.top()),
         ))
     }
@@ -35,13 +32,10 @@ pub(super) fn record(h: &mut History, s: &Snapshot) {
     h.moving_tip = true;
     let values =
         [s.cpu, s.liquid, s.pump.map(|x| x as f32), s.gpu].map(|v| v.filter(|x| x.is_finite()));
-    if h.slots.len() < SLOTS {
-        h.head = h.slots.len();
-        h.slots.push(values);
-    } else {
-        h.head = (h.head + 1) % SLOTS;
-        h.slots[h.head] = values;
+    if h.slots.len() > SLOTS {
+        h.slots.pop_front();
     }
+    h.slots.push_back(values);
     // Keep the vertical axis fixed through normal fluctuations. Only a
     // genuinely out-of-scale value can extend a bound, with spare headroom.
     for (i, reading) in values.iter().enumerate() {
@@ -101,13 +95,14 @@ fn chart(ui: &Ui, boxr: Rect, samples: &History, i: usize, c: Color32, unit: &st
     if track.hovered() {
         crate::shell::pointer::track();
     }
-    let head = samples.head;
+    let head = samples.slots.len() - 1;
+    let shift = if head == SLOTS { t } else { 0. };
     let mut tip = None;
     let mut line = Vec::with_capacity(1 + head * 5);
     let mut fill = Mesh::default();
     let mut prev: Option<Pos2> = None;
-    for j in 0..=head {
-        let Some(q) = samples.point(j, i, b) else {
+    for j in usize::from(shift == 1.)..=head {
+        let Some(q) = samples.point(j, i, b, shift) else {
             if line.len() > 1 {
                 p.add(Shape::line(std::mem::take(&mut line), (2., c)));
             }
@@ -115,30 +110,45 @@ fn chart(ui: &Ui, boxr: Rect, samples: &History, i: usize, c: Color32, unit: &st
             prev = None;
             continue;
         };
-        if let Some(a) = prev {
-            // Only the newest segment grows. A finished segment's
-            // geometry does not depend on the next sample.
-            let progress = if j == head { t } else { 1. };
+        let previous = prev.replace(q);
+        if j == 0 && shift > 0. {
+            continue;
+        }
+        // Clip the outgoing curve and grow the incoming one by exactly the
+        // same amount. Both use the original endpoints for interpolation.
+        let mut push = |end: Pos2| {
+            let k = fill.vertices.len() as u32;
+            fill.colored_vertex(end, c.gamma_multiply(0.23));
+            fill.colored_vertex(pos2(end.x, b.bottom() + 6.), Color32::TRANSPARENT);
+            if !line.is_empty() {
+                fill.add_triangle(k - 2, k - 1, k);
+                fill.add_triangle(k, k - 1, k + 1);
+            } else {
+                p.circle_filled(end, 1.55, c);
+            }
+            line.push(end);
+        };
+        if let Some(a) = previous {
+            let start = if j == 1 { shift } else { 0. };
+            let stop = if j == head { t } else { 1. };
+            if start > 0. {
+                push(pos2(b.left(), lerp(a.y..=q.y, smooth(start))));
+            }
             for step in 1..=5 {
-                let u = progress * step as f32 / 5.;
-                let end = pos2(lerp(a.x..=q.x, u), lerp(a.y..=q.y, smooth(u)));
-                let k = fill.vertices.len() as u32 - 2;
-                fill.colored_vertex(end, c.gamma_multiply(0.23));
-                fill.colored_vertex(pos2(end.x, b.bottom() + 6.), Color32::TRANSPARENT);
-                fill.add_triangle(k, k + 1, k + 2);
-                fill.add_triangle(k + 2, k + 1, k + 3);
-                line.push(end);
+                let u = lerp(start..=stop, step as f32 / 5.);
+                let x = if j == SLOTS && step == 5 {
+                    b.right()
+                } else {
+                    lerp(a.x..=q.x, u)
+                };
+                push(pos2(x, lerp(a.y..=q.y, smooth(u))));
             }
         } else {
-            fill.colored_vertex(q, c.gamma_multiply(0.23));
-            fill.colored_vertex(pos2(q.x, b.bottom() + 6.), Color32::TRANSPARENT);
-            line.push(q);
-            p.circle_filled(q, 1.55, c);
+            push(pos2(q.x.min(b.right()), q.y));
         }
         if j == head {
             tip = line.last().copied();
         }
-        prev = Some(q);
     }
     if !fill.indices.is_empty() {
         p.add(fill);
@@ -152,9 +162,13 @@ fn chart(ui: &Ui, boxr: Rect, samples: &History, i: usize, c: Color32, unit: &st
         p.circle_filled(q, 1.6, TEXT);
     }
     if let Some(pos) = track.hover_pos() {
-        let j = remap_clamp(pos.x, b.x_range(), 0.0..=(SLOTS - 1) as f32).round() as usize;
+        let x = remap_clamp(pos.x, b.x_range(), 0.0..=(SLOTS - 1) as f32) + shift;
+        let mut j = (x.round() as usize).max(usize::from(shift > 0.));
+        if j == head - 1 && x >= j as f32 + t * 0.5 {
+            j = head;
+        }
         if let Some(v) = samples.get(j, i)
-            && let Some(mut q) = samples.point(j, i, b)
+            && let Some(mut q) = samples.point(j, i, b, shift)
         {
             if j == head
                 && let Some(dot) = tip
@@ -268,7 +282,14 @@ impl App {
         // gets. Resuming motion must not rewind an already displayed tip.
         self.history.moving_tip &= crate::glass::animating(ui);
         let t = if self.history.moving_tip {
-            smooth(self.last.elapsed().as_secs_f32() / 0.56)
+            let interval = if self.demo {
+                Duration::from_millis(750)
+            } else {
+                crate::controller::dashboard_interval(Duration::from_millis(
+                    self.live.poll_interval_ms.clamp(750, 10000),
+                ))
+            };
+            (self.last.elapsed().as_secs_f32() / interval.as_secs_f32()).min(1.)
         } else {
             1.
         };
@@ -476,14 +497,14 @@ mod tests {
             };
             record(&mut h, &s);
         }
-        assert_eq!(h.slots.len(), 40);
+        assert_eq!(h.slots.len(), SLOTS + 1);
         assert_eq!(h.range(0), Some((37., 38.)));
         assert_eq!(h.range(1), None);
-        assert_eq!(h.head, 0);
-        assert_eq!(h.get(39, 0), None);
+        assert_eq!(h.get(6, 0), None);
+        assert_eq!(h.get(SLOTS, 0), Some(38.));
     }
     #[test]
-    fn wrapped_trace_and_fill_stop_at_the_moving_dot() {
+    fn scrolling_trace_and_fill_span_the_plot_and_stop_at_the_right_edge() {
         let mut h = History::default();
         let mut s = Snapshot::default();
         for n in 0..SLOTS + 17 {
@@ -491,11 +512,11 @@ mod tests {
             record(&mut h, &s);
         }
         assert_eq!(h.range(1), Some((26., 27.)));
-        assert_eq!(h.get(h.head + 1, 1), None);
+        assert_eq!(h.get(SLOTS + 1, 1), None);
         let card = Rect::from_min_size(pos2(20., 20.), vec2(220., 200.));
         let ctx = Context::default();
         theme(&ctx);
-        for progress in [0., 0.5, 1.] {
+        for progress in [0., 0.1, 0.5, 0.99, 1.] {
             let mut out = ctx.run_ui(RawInput::default(), |ui| {
                 chart(ui, card, &h, 1, MINT, "°C", progress);
             });
@@ -508,12 +529,22 @@ mod tests {
                     _ => None,
                 })
                 .expect("missing live dot");
+            assert_eq!(dot.x, card.right() - 21.);
             let mut traces = 0;
             let mut fills = 0;
             for shape in &out.shapes {
                 match &shape.shape {
                     Shape::Path(path) => {
                         traces += 1;
+                        assert_eq!(path.points[0].x, card.left() + 21.);
+                        assert!(path.points.windows(2).all(|w| w[0].x <= w[1].x));
+                        let transition = path.points.iter().find(|q| q.y == dot.y).unwrap();
+                        let expected =
+                            card.left() + 21. + (24. - progress) * (card.width() - 42.) / 39.;
+                        assert!(
+                            (transition.x - expected).abs() < 0.001,
+                            "{progress} {transition:?} {expected}"
+                        );
                         assert_eq!(path.points.last(), Some(&dot));
                     }
                     Shape::Mesh(mesh) if mesh.vertices[0].pos != dot => {
@@ -528,7 +559,76 @@ mod tests {
         }
     }
     #[test]
-    fn only_the_tip_advances_even_when_old_extrema_expire() {
+    fn all_four_charts_keep_their_history_across_multiple_windows() {
+        let mut h = History::default();
+        let mut s = Snapshot::default();
+        let ctx = Context::default();
+        theme(&ctx);
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(280., 220.));
+        for n in 0..SLOTS * 3 + 2 {
+            s.cpu = Some(40. + (n % 10) as f32);
+            s.liquid = Some(27. + (n % 2) as f32);
+            s.pump = Some(1900 + (n % 30) as u32);
+            s.gpu = Some(36. + (n % 4) as f32);
+            record(&mut h, &s);
+            if n < SLOTS - 1 {
+                continue;
+            }
+            let t = if n == SLOTS - 1 { 1. } else { 0.5 };
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                for i in 0..4 {
+                    chart(ui, card, &h, i, BLUE, "", t);
+                }
+            });
+            out.textures_delta.clear();
+            let tips = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Circle(d) if d.fill == TEXT => Some(d.center.x),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(tips, [card.right() - 21.; 4], "sample {n}");
+            assert_eq!(
+                h.slots.back(),
+                Some(&[s.cpu, s.liquid, s.pump.map(|v| v as f32), s.gpu])
+            );
+            assert_eq!(
+                h.get(h.slots.len() - SLOTS, 0),
+                Some(40. + ((n + 1 - SLOTS) % 10) as f32)
+            );
+        }
+    }
+    #[test]
+    fn a_missing_reading_still_breaks_the_scrolling_line() {
+        let mut h = History::default();
+        let mut s = Snapshot::default();
+        for n in 0..=SLOTS {
+            s.cpu = (n != 20).then_some(45.);
+            record(&mut h, &s);
+        }
+        let ctx = Context::default();
+        theme(&ctx);
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(240., 200.));
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            chart(ui, card, &h, 0, BLUE, "°C", 0.5);
+        });
+        out.textures_delta.clear();
+        let traces = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Path(path) => Some(&path.points),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(traces.len(), 2);
+        assert!(traces[0].last().unwrap().x < card.center().x);
+        assert!(traces[1][0].x > card.center().x);
+    }
+    #[test]
+    fn scrolling_preserves_vertical_scale_when_old_extrema_expire() {
         let mut h = History::default();
         let mut s = Snapshot {
             liquid: Some(31.),
@@ -548,14 +648,13 @@ mod tests {
         s.pump = Some(2180);
         record(&mut h, &s);
 
-        let points = [1, 2, 3].map(|i| h.point(2, i, b));
+        let points = [1, 2, 3].map(|i| h.point(2, i, b, 0.));
         for _ in 0..40 {
             record(&mut h, &s);
         }
         assert_eq!(h.axes, saved);
-        assert_eq!(h.head, 2);
-        assert_eq!(points, [1, 2, 3].map(|i| h.point(2, i, b)));
+        assert_eq!(points, [1, 2, 3].map(|i| h.point(3, i, b, 1.)));
         assert_eq!(h.range(3), Some((43., 43.)));
-        assert!(h.point(3, 3, b).is_none());
+        assert_eq!(h.point(SLOTS, 3, b, 1.).unwrap().x, b.right());
     }
 }
