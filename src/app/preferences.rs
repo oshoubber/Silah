@@ -68,7 +68,7 @@ impl App {
         } else if crate::setup::available() || self.demo {
             let (text, action) = if upgrade {
                 (
-                    "Update Silah CPU Sensor for motherboard RPM and optional P28 control.",
+                    "Update the sensor for slower background sampling and motherboard fan support.",
                     "Update sensor",
                 )
             } else {

@@ -2,6 +2,8 @@
 //! Each timestamped registry value is volatile and written atomically.
 use windows_sys::w;
 pub const WAKE: *const u16 = w!("Global\\SilahCpuSensor.Demand.v1");
+pub const FAST_WAKE: *const u16 = w!("Global\\SilahCpuSensor.FastDemand.v1");
+pub const BACKGROUND_MS: u32 = 1200;
 pub const KEY: *const u16 = w!("SOFTWARE\\SilahCpuSensor");
 pub const VALUE: *const u16 = w!("SampleV1");
 

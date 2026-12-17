@@ -1,6 +1,7 @@
 use crate::sensors::board::Board;
 use crate::{
     model::*,
+    sensor_wire::BACKGROUND_MS,
     sensors::{Gpu, Temperatures},
     usb::*,
 };
@@ -78,6 +79,9 @@ impl Controller {
                     let now = Instant::now();
                     let control_due = now >= poll;
                     if control_due || observe && now >= read {
+                        if observe || s.poll_interval_ms < u64::from(BACKGROUND_MS) {
+                            crate::sensors::request_fast_samples();
+                        }
                         (readings.cpu, readings.cpu_source) = cpu.sample();
                         readings.gpu = gpu.read();
                         if !blocked && !control_due {
@@ -423,23 +427,21 @@ impl Devices {
         }
         s.header_status = None;
         s.header_rpm = [None; 2];
-        s.needs_sensor_update = false;
+        s.needs_sensor_update =
+            s.cpu_source == "Silah CPU Sensor" && !crate::sensors::supports_adaptive_sampling();
         if self.board.is_none()
             && state
                 .fan_aliases
                 .iter()
                 .any(|(k, v)| k.starts_with("/lpc/") && !v.trim().is_empty())
+            && let Some(sample) = crate::sensors::fan_sample()
         {
-            if let Some(sample) = crate::sensors::fan_sample() {
-                if sample.chip == 0x8696 && state.paired() {
-                    s.header_status = crate::sensors::header_status();
-                    s.needs_sensor_update = s.header_status.is_none();
-                    s.header_rpm = [sample.rpm[1], sample.rpm[3]];
-                }
-                crate::sensors::board::add_readings(state, sample, &mut s.fans);
-            } else if s.cpu_source == "Silah CPU Sensor" {
-                s.needs_sensor_update = !crate::sensors::supports_fan_samples();
+            if sample.chip == 0x8696 && state.paired() {
+                s.header_status = crate::sensors::header_status();
+                s.needs_sensor_update |= s.header_status.is_none();
+                s.header_rpm = [sample.rpm[1], sample.rpm[3]];
             }
+            crate::sensors::board::add_readings(state, sample, &mut s.fans);
         }
         if self.p28.is_none() {
             self.p28 = locate(&u, RECEIVER).and_then(|p| Usb::open(p, 64))

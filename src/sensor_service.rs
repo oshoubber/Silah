@@ -226,9 +226,10 @@ fn run(handle: SERVICE_STATUS_HANDLE, stop: HANDLE) -> Result<(), u32> {
     let key = output_key()?;
     publish(&key, None)?;
     let event = demand_event(sensor_wire::WAKE)?;
+    let fast = demand_event(sensor_wire::FAST_WAKE)?;
     let fan_event = demand_event(sensor_wire::FAN_WAKE)?;
     status(handle, SERVICE_RUNNING, 0);
-    let result = monitor(stop, event.0, |v, fans| {
+    let result = monitor(stop, event.0, fast.0, |v, fans| {
         publish(&key, v)?;
         fans.tick(&key, fan_event.0, unsafe { GetTickCount64() });
         Ok(())
@@ -236,9 +237,30 @@ fn run(handle: SERVICE_STATUS_HANDLE, stop: HANDLE) -> Result<(), u32> {
     let _ = publish(&key, None);
     result
 }
+// Renew the faster cadence from live dashboard reads. A short lease spans
+// adjacent polls and expires even if the editor exits unexpectedly.
+#[derive(Default)]
+struct Cadence {
+    fast_until: u64,
+}
+impl Cadence {
+    fn delay(&mut self, now: u64, fast: bool, next_fan_sample: u64) -> u32 {
+        if fast {
+            self.fast_until = now + 1800;
+        }
+        // Finish the second half of an existing fan interval before slowing
+        // down. This keeps RPM and header control on their usual cadence.
+        if now < self.fast_until || (now < next_fan_sample && next_fan_sample - now <= 600) {
+            600
+        } else {
+            sensor_wire::BACKGROUND_MS
+        }
+    }
+}
 fn monitor(
     stop: HANDLE,
     event: HANDLE,
+    fast: HANDLE,
     mut write: impl FnMut(Option<f32>, &mut FanMonitor) -> Result<(), u32>,
 ) -> Result<(), u32> {
     let signals = [stop, event];
@@ -257,6 +279,7 @@ fn monitor(
         let mut next_open = 0;
         let mut misses = 0;
         let mut last_demand = unsafe { GetTickCount64() };
+        let mut cadence = Cadence::default();
         loop {
             let now = unsafe { GetTickCount64() };
             if unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0 {
@@ -281,7 +304,9 @@ fn monitor(
                 }
             }
             write(reading, &mut fans)?;
-            match unsafe { WaitForSingleObject(stop, 600) } {
+            let requested = unsafe { WaitForSingleObject(fast, 0) } == WAIT_OBJECT_0;
+            let delay = cadence.delay(now, requested, fans.next_sample);
+            match unsafe { WaitForSingleObject(stop, delay) } {
                 WAIT_OBJECT_0 => return Ok(()),
                 WAIT_TIMEOUT => {}
                 _ => return Err(unsafe { GetLastError() }),
@@ -327,7 +352,19 @@ mod tests {
         let event = demand_event(null()).unwrap();
         let stop = Handle(unsafe { CreateEventW(null(), 1, 1, null()) });
         assert!(!stop.0.is_null());
-        monitor(stop.0, event.0, |_, _| panic!("Unexpected sample")).unwrap();
+        let fast = demand_event(null()).unwrap();
+        monitor(stop.0, event.0, fast.0, |_, _| panic!("Unexpected sample")).unwrap();
+    }
+    #[test]
+    fn dashboard_demand_expires_without_delaying_the_next_fan_read() {
+        let mut cadence = Cadence::default();
+        assert_eq!(cadence.delay(0, false, 0), 1200);
+        assert_eq!(cadence.delay(1200, true, 2150), 600);
+        assert_eq!(cadence.delay(1800, false, 2150), 600);
+        assert_eq!(cadence.delay(2400, false, 3350), 600);
+        assert_eq!(cadence.delay(3000, false, 3350), 600);
+        assert_eq!(cadence.delay(3600, false, 4550), 1200);
+        assert_eq!(cadence.delay(4800, true, 5750), 600);
     }
     #[test]
     fn motherboard_sample_requires_a_known_chip_and_recent_readings() {

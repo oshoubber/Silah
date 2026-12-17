@@ -36,9 +36,13 @@ fn signal(name: *const u16) -> bool {
         signaled != 0
     }
 }
-pub fn supports_fan_samples() -> bool {
+pub fn request_fast_samples() {
+    signal(sensor_wire::FAST_WAKE);
+}
+
+pub fn supports_adaptive_sampling() -> bool {
     unsafe {
-        let event = OpenEventW(EVENT_MODIFY_STATE, 0, sensor_wire::FAN_WAKE);
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, sensor_wire::FAST_WAKE);
         if event.is_null() {
             return false;
         }

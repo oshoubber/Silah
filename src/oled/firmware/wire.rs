@@ -1,4 +1,7 @@
-use super::{TARGET, error, package::Package};
+use super::{
+    TARGET, error,
+    package::{Package, Part},
+};
 use crate::{
     oled::{frame, packet, send, timestamp},
     usb::Usb,
@@ -39,9 +42,15 @@ pub(super) fn read_version(usb: &Usb) -> io::Result<u32> {
     version(&send(usb, 10, 0, &[])?)
 }
 
+#[derive(Debug, Default)]
+pub(super) struct Listing {
+    dirs: String,
+    files: String,
+}
+
 pub(super) trait Link {
     fn stop(&self) -> io::Result<()>;
-    fn list(&self, dir: &str) -> io::Result<String>;
+    fn list(&self, dir: &str) -> io::Result<Listing>;
     fn put(&self, path: &str, data: &[u8]) -> io::Result<()>;
     fn commit(&self) -> io::Result<()>;
     fn restart_screen(&self) -> io::Result<()>;
@@ -51,7 +60,7 @@ impl Link for Usb {
     fn stop(&self) -> io::Result<()> {
         send(self, 0x7b, 0, &[]).map(drop)
     }
-    fn list(&self, dir: &str) -> io::Result<String> {
+    fn list(&self, dir: &str) -> io::Result<Listing> {
         read_listing(dir, || {
             let p = frame(file_header(0x63, dir, 0, timestamp()), &[])?;
             self.oled_listing_fragment(&p)
@@ -72,7 +81,7 @@ impl Link for Usb {
 fn read_listing(
     dir: &str,
     mut next_page: impl FnMut() -> io::Result<Vec<u8>>,
-) -> io::Result<String> {
+) -> io::Result<Listing> {
     // Drain all 20 pages even when the first contains a complete list.
     // Otherwise the next directory can receive padding from this request.
     let mut bytes = Vec::with_capacity(20 * 512);
@@ -86,17 +95,69 @@ fn read_listing(
         }
         bytes.extend(page);
     }
-    let text = std::str::from_utf8(&bytes)
+    let (dirs, files) = std::str::from_utf8(&bytes)
         .ok()
         .and_then(|s| s.strip_prefix("result:dir:"))
         .and_then(|s| s.split_once("file:"))
-        .ok_or_else(|| error(format!("The OLED returned an invalid file list for {dir}.")))?;
-    Ok(text.1.trim_end_matches('\0').to_owned())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("The OLED returned an invalid file list for {dir}."),
+            )
+        })?;
+    Ok(Listing {
+        dirs: dirs.to_owned(),
+        files: files.trim_end_matches('\0').to_owned(),
+    })
 }
 
 fn contains(list: &str, name: &str) -> bool {
     list.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'))
         .any(|s| s == name)
+}
+
+fn check_tmp(link: &impl Link) -> io::Result<Listing> {
+    let tmp = link.list("/tmp")?;
+    if contains(&tmp.files, "ota_boot_set") {
+        return Err(error(
+            "An OLED update is already pending. Stopped before installation.",
+        ));
+    }
+    Ok(tmp)
+}
+
+// A write acknowledgement can precede directory creation and file visibility.
+// Retry only complete listing reads. Never retry a partial USB exchange or a write.
+fn wait_for_files(
+    link: &impl Link,
+    expected: &[Part],
+    wait: &mut impl FnMut(Duration),
+) -> io::Result<()> {
+    let check = || -> io::Result<bool> {
+        let tmp = check_tmp(link)?;
+        if !contains(&tmp.files, "ota_config.in") || !contains(&tmp.dirs, &format!("ota_v{TARGET}"))
+        {
+            return Ok(false);
+        }
+        let stage = link.list(STAGE)?;
+        Ok(expected
+            .iter()
+            .all(|part| contains(&stage.files, &part.name)))
+    };
+    for attempt in 1..=12 {
+        wait(Duration::from_millis(250));
+        match check() {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData && attempt < 12 => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error(if expected.is_empty() {
+        "The OLED didn’t make the update folder available. No firmware parts were sent."
+    } else {
+        "The OLED couldn’t confirm all files. Firmware installation was not started."
+    }))
 }
 
 // Never delete the device's existing application. Stop on any missing
@@ -109,42 +170,29 @@ pub(super) fn transfer(
     mut wait: impl FnMut(Duration),
 ) -> io::Result<()> {
     link.stop()?;
-    if contains(&link.list("/tmp")?, "ota_boot_set") {
-        return Err(error(
-            "An earlier screen update is pending. No files were sent.",
-        ));
-    }
-    if contains(&link.list("/usr/data")?, "mainapp") {
+    check_tmp(link)?;
+    if contains(&link.list("/usr/data")?.files, "mainapp") {
         return Err(error(
             "This screen has a separate system application. Use L-Connect for this revision.",
         ));
     }
     link.put("/tmp/ota_config.in", &image.config)?;
-    // Query the staging directory before transferring the numbered parts.
-    let _ = link.list(STAGE)?;
+    progress("Waiting for the OLED update folder…".into());
+    wait_for_files(link, &[], &mut wait)?;
     for (i, p) in image.parts.iter().enumerate() {
         progress(format!("Sending file {} of {}", i + 1, image.parts.len()));
         link.put(&format!("{STAGE}/{}", p.name), &p.data)?;
     }
     progress("Checking files on the screen…".into());
-    let folder = link.list(STAGE)?;
-    if image.parts.iter().any(|p| !contains(&folder, &p.name)) {
-        return Err(error(
-            "The OLED couldn’t confirm all files. Firmware installation was not started.",
-        ));
-    }
-    if contains(&link.list("/tmp")?, "ota_boot_set") {
-        return Err(error(
-            "Unexpected update status. Stopped before installation.",
-        ));
-    }
+    wait_for_files(link, &image.parts, &mut wait)?;
+    check_tmp(link)?;
     *committed = true;
     progress(format!("Installing {TARGET} on the OLED…"));
     link.commit()?;
     wait(Duration::from_secs(5));
     for _ in 0..15 {
         wait(Duration::from_secs(2));
-        if contains(&link.list("/tmp")?, "ota_boot_set") {
+        if contains(&link.list("/tmp")?.files, "ota_boot_set") {
             progress("Restarting the OLED…".into());
             return link.restart_screen();
         }
@@ -154,14 +202,13 @@ pub(super) fn transfer(
 
 #[cfg(test)]
 mod tests {
-    use super::super::package::Part;
     use super::*;
     use std::cell::RefCell;
     #[test]
     fn consecutive_directory_reads_consume_all_padding_and_require_valid_lists() {
         let mut pages = (0..40).map(|i| {
             let mut page = match i {
-                0 => b"result:dir:file:".to_vec(),
+                0 => b"result:dir:ota_v2026091101/file:ota_config.in/".to_vec(),
                 20 => b"result:dir:file:version/app.cfg/boot.h264/boot.sign/fb.cfg/".to_vec(),
                 _ => vec![],
             };
@@ -169,9 +216,11 @@ mod tests {
             page
         });
         let mut read = || Ok(pages.next().unwrap());
-        assert_eq!(read_listing("/tmp", &mut read).unwrap(), "");
-        let files = read_listing("/usr/data", &mut read).unwrap();
-        assert!(contains(&files, "boot.h264"));
+        let tmp = read_listing("/tmp", &mut read).unwrap();
+        assert!(contains(&tmp.dirs, "ota_v2026091101"));
+        assert!(contains(&tmp.files, "ota_config.in"));
+        let listing = read_listing("/usr/data", &mut read).unwrap();
+        assert!(contains(&listing.files, "boot.h264"));
         assert_eq!(pages.len(), 0);
         for len in [0, 32, 512] {
             let err = read_listing(STAGE, || Ok(vec![0; len])).unwrap_err();
@@ -182,15 +231,40 @@ mod tests {
     struct Mock {
         log: RefCell<Vec<String>>,
         fail: &'static str,
+        reads: std::cell::Cell<usize>,
     }
     impl Link for Mock {
         fn stop(&self) -> io::Result<()> {
             self.log.borrow_mut().push("stop".into());
             Ok(())
         }
-        fn list(&self, d: &str) -> io::Result<String> {
+        fn list(&self, d: &str) -> io::Result<Listing> {
             let log = self.log.borrow();
-            Ok(match d {
+            if d == "/tmp" && !log.iter().any(|s| s == "commit") && log.len() > 1 {
+                self.reads.set(self.reads.get() + 1);
+                if self.fail == "no-folder" || (self.fail == "late" && self.reads.get() == 1) {
+                    return Ok(Listing::default());
+                }
+                if self.fail == "pending" {
+                    return Ok(Listing {
+                        files: "ota_boot_set".into(),
+                        ..Default::default()
+                    });
+                }
+                return Ok(Listing {
+                    dirs: "ota_v2026091101/".into(),
+                    files: "ota_config.in/".into(),
+                });
+            }
+            if d == STAGE {
+                if self.fail == "partial" {
+                    return Err(error("Incomplete page"));
+                }
+                if self.fail == "invalid" || self.fail == "late" && self.reads.get() == 2 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            let files = match d {
                 "/tmp"
                     if self.fail == "stale"
                         || (log.iter().any(|s| s == "commit") && self.fail != "timeout") =>
@@ -198,11 +272,15 @@ mod tests {
                     "ota_boot_set"
                 }
                 "/usr/data" if self.fail == "legacy" => "mainapp",
+                STAGE if log.len() == 2 || self.fail == "late" && self.reads.get() == 4 => "",
                 STAGE if self.fail == "missing" => "part-1.backup",
                 STAGE => "part-1",
                 _ => "",
-            }
-            .into())
+            };
+            Ok(Listing {
+                files: files.into(),
+                ..Default::default()
+            })
         }
         fn put(&self, name: &str, _: &[u8]) -> io::Result<()> {
             self.log.borrow_mut().push(name.into());
@@ -233,7 +311,18 @@ mod tests {
             }],
         };
         for fail in [
-            "stale", "legacy", "write", "missing", "commit", "timeout", "",
+            "stale",
+            "legacy",
+            "write",
+            "no-folder",
+            "invalid",
+            "partial",
+            "pending",
+            "missing",
+            "commit",
+            "timeout",
+            "late",
+            "",
         ] {
             let m = Mock {
                 fail,
@@ -242,15 +331,29 @@ mod tests {
             let mut started = false;
             let result = transfer(&m, &image, &mut started, |_| {}, |_| {});
             let log = m.log.borrow();
-            assert_eq!(result.is_ok(), fail.is_empty());
-            assert_eq!(started, matches!(fail, "commit" | "timeout" | ""));
+            let success = matches!(fail, "" | "late");
+            assert_eq!(result.is_ok(), success, "{fail} {result:?}");
+            assert_eq!(started, success || matches!(fail, "commit" | "timeout"));
+            assert!(log.iter().filter(|s| s.ends_with("ota_config.in")).count() <= 1);
+            assert!(log.iter().filter(|s| s.ends_with("part-1")).count() <= 1);
+            if matches!(fail, "no-folder" | "invalid" | "partial" | "pending") {
+                assert_eq!(log.len(), 2);
+                assert_eq!(
+                    m.reads.get(),
+                    if matches!(fail, "partial" | "pending") {
+                        1
+                    } else {
+                        12
+                    }
+                );
+            }
             assert_eq!(
                 log.iter().filter(|s| *s == "commit").count(),
                 usize::from(started)
             );
             assert_eq!(
                 log.iter().filter(|s| *s == "restart").count(),
-                usize::from(fail.is_empty())
+                usize::from(success)
             );
             if matches!(fail, "stale" | "legacy") {
                 assert_eq!(log.len(), 1)
