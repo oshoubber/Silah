@@ -161,6 +161,12 @@ impl Usb {
             .map_err(|e| io::Error::new(e.kind(), format!("USB write failed ({e})")))?;
         matching_reply(Reply::Oled(expected), ms, |remaining| self.read(remaining))
     }
+    pub fn install_oled(&self, bytes: &[u8]) -> io::Result<InstallAck> {
+        // The screen runs the installer synchronously before answering. A
+        // failed write must never enter the missing-reply recovery path.
+        self.write(bytes, 2000)?;
+        install_reply(|remaining| self.read(remaining))
+    }
     // Directory replies are text fragments, not command acknowledgements.
     pub fn oled_listing_fragment(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
         self.write(bytes, 2000)?;
@@ -168,6 +174,31 @@ impl Usb {
     }
     pub fn oled_restart(&self, bytes: &[u8]) -> io::Result<()> {
         self.write(bytes, 2000)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum InstallAck {
+    Received,
+    TimedOut,
+}
+
+fn install_reply(mut read: impl FnMut(u32) -> io::Result<Vec<u8>>) -> io::Result<InstallAck> {
+    let reply = matching_reply(Reply::Oled(0x2b), 90_000, |remaining| {
+        read(remaining).map_err(|err| {
+            // WinUSB reports a pipe timeout as ERROR_SEM_TIMEOUT.
+            if err.raw_os_error() == Some(121) {
+                io::Error::new(io::ErrorKind::TimedOut, err)
+            } else {
+                err
+            }
+        })
+    });
+    match reply {
+        Ok(bytes) if bytes.get(1) == Some(&200) => Ok(InstallAck::Received),
+        Ok(_) => Err(io::Error::other("Unexpected OLED installation reply.")),
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => Ok(InstallAck::TimedOut),
+        Err(err) => Err(err),
     }
 }
 
@@ -535,6 +566,23 @@ impl Hid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installation_waits_for_a_slow_reply_and_distinguishes_usb_timeouts() {
+        let mut replies = [vec![], vec![0x28, 200], vec![0x2b, 200]].into_iter();
+        let ack = install_reply(|remaining| {
+            assert!(remaining > 60_000);
+            Ok(replies.next().unwrap())
+        })
+        .unwrap();
+        assert_eq!(ack, InstallAck::Received);
+        assert_eq!(
+            install_reply(|_| Err(io::Error::from_raw_os_error(121))).unwrap(),
+            InstallAck::TimedOut
+        );
+        assert!(install_reply(|_| Err(io::Error::from_raw_os_error(5))).is_err());
+        assert!(install_reply(|_| Ok(vec![0x2b, 0])).is_err());
+        assert!(install_reply(|_| Ok(vec![0x2b])).is_err());
+    }
     #[test]
     fn listing_skips_usb_terminators_but_counts_padded_pages() {
         let mut data = b"result:dir:file:".to_vec();

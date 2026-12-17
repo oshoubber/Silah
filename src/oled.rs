@@ -351,6 +351,7 @@ struct Video {
     playback: Playback,
     buf: Vec<u8>,
     tick: u32,
+    started: bool,
     completed_loops: u64,
     queue_depth: u8,
     waiting_since: Option<Instant>,
@@ -372,6 +373,7 @@ impl Video {
                 .unwrap_or_default()
                 .as_nanos()
                 / 100) as u32,
+            started: false,
             completed_loops: 0,
             queue_depth: 0,
             waiting_since: None,
@@ -409,6 +411,7 @@ impl Video {
                     format!("OLED video stopped (0x79, {n} bytes, end={end}). {e}"),
                 )
             })?;
+            self.started = true;
             if end {
                 self.completed_loops += 1;
             }
@@ -467,7 +470,7 @@ impl Recovery {
         match input {
             Some(Action::Brightness(b @ 1..)) if self.due.is_some() => {
                 self.due = None;
-                Some(Action::Scene(scene.clone(), b))
+                Some(restore_display(scene, b))
             }
             Some(action) => {
                 *self = Self::default();
@@ -475,7 +478,7 @@ impl Recovery {
             }
             None if self.due.is_some_and(|at| now >= at) => {
                 self.due = None;
-                Some(Action::Scene(scene.clone(), brightness))
+                Some(restore_display(scene, brightness))
             }
             None => None,
         }
@@ -506,6 +509,13 @@ pub enum Action {
     Brightness(u8),
     Firmware(firmware::Command),
     Quit,
+}
+fn restore_display(scene: &Scene, brightness: u8) -> Action {
+    if brightness == 0 || scene.layers.is_empty() {
+        Action::Brightness(brightness)
+    } else {
+        Action::Scene(scene.clone(), brightness)
+    }
 }
 pub struct Screen {
     pub tx: Sender<Action>,
@@ -573,11 +583,7 @@ impl Screen {
                         (refresh_tx, refresh_rx) = mpsc::channel();
                         recovery = Recovery::default();
                         if !maintenance.paused && !stop.load(Ordering::Acquire) {
-                            queued = Some(if active_brightness > 0 {
-                                Action::Scene((*active).clone(), active_brightness)
-                            } else {
-                                Action::Brightness(0)
-                            });
+                            queued = Some(restore_display(&active, active_brightness));
                         }
                     }
                     continue;
@@ -640,6 +646,7 @@ impl Screen {
                             let cached = match cached {
                                 Ok(value) => value,
                                 Err(e) => {
+                                    maintenance.display_result(&fw, &wake_ui, false);
                                     note(format!("@display-error:{e}"));
                                     return Ok(());
                                 }
@@ -650,6 +657,7 @@ impl Screen {
                                 match media::encode(&scene, &v, png) {
                                     Ok(frame) => Some(frame),
                                     Err(err) => {
+                                        maintenance.display_result(&fw, &wake_ui, false);
                                         note(format!("@display-error:{err}"));
                                         return Ok(());
                                     }
@@ -704,6 +712,7 @@ impl Screen {
                                 return Ok(());
                             };
                             let usb = dev.insert(connected);
+                            maintenance.check_startup(usb, &fw);
                             if let Some(playback) = cached {
                                 let mut video = Video::open(usb, playback)?;
                                 video.step(usb)?;
@@ -736,7 +745,7 @@ impl Screen {
                                 active = Arc::new(Scene::default());
                                 previous.clear();
                                 pending = false;
-                            } else if active_brightness > 0 {
+                            } else {
                                 active_brightness = b;
                             }
                             let usb = match dev.as_ref() {
@@ -744,6 +753,7 @@ impl Screen {
                                 None => dev.insert(open_display()?),
                             };
                             send(usb, 0x0e, b.min(100) / 2, &[])?;
+                            maintenance.check_startup(usb, &fw);
                             note("@display-ready".into());
                         }
                         _ => {}
@@ -756,7 +766,11 @@ impl Screen {
                     }
                     // The video receiver is also the destination for the PNG.
                     // Keep at most one overlay queued until the receiver drains.
-                    if pending && movie.as_ref().is_none_or(|v| v.waiting_since.is_none()) {
+                    let started = movie.as_ref().is_none_or(|v| v.started);
+                    if pending
+                        && started
+                        && movie.as_ref().is_none_or(|v| v.waiting_since.is_none())
+                    {
                         match refresh_rx.try_recv() {
                             Ok(Ok(buf)) => {
                                 pending = false;
@@ -765,11 +779,20 @@ impl Screen {
                             Ok(Err(err)) => {
                                 // A local overlay error should leave the video running.
                                 pending = false;
+                                maintenance.display_result(&fw, &wake_ui, false);
                                 note(format!("@display-error:{err}"));
                             }
-                            Err(TryRecvError::Disconnected) => pending = false,
+                            Err(TryRecvError::Disconnected) => {
+                                pending = false;
+                                maintenance.display_result(&fw, &wake_ui, false);
+                            }
                             _ => {}
                         }
+                    }
+                    // A live overlay can still be waiting for the first video
+                    // block to drain. Wait for both acknowledgements.
+                    if maintenance.restoring() && started && !pending {
+                        maintenance.display_result(&fw, &wake_ui, true);
                     }
                     if Instant::now() >= next {
                         next = Instant::now() + Duration::from_secs(1);
@@ -803,11 +826,15 @@ impl Screen {
                     previous.clear();
                     if active_brightness > 0 && !stop.load(Ordering::Acquire) {
                         let delay = recovery.schedule(Instant::now()).as_secs();
+                        if recovery.failures >= 3 {
+                            maintenance.display_result(&fw, &wake_ui, false);
+                        }
                         display_log(&format!("{e} · retry in {delay}s"));
                         note(format!(
                             "@display-retry:OLED reconnecting in {delay}s · {e}"
                         ));
                     } else {
+                        maintenance.display_result(&fw, &wake_ui, false);
                         note(format!("@display-error:{e}"));
                     }
                 }
@@ -832,6 +859,20 @@ fn labels(scene: &Scene, v: &Snapshot) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware_restart_restores_the_active_layout_brightness_or_off_state() {
+        let scene = Scene {
+            layers: vec![Layer::new_widget(Widget::default()), Layer::default()],
+            ..Default::default()
+        };
+        assert!(matches!(restore_display(&scene, 67),Action::Scene(s,67) if s == scene));
+        assert!(matches!(restore_display(&scene, 0), Action::Brightness(0)));
+        assert!(matches!(
+            restore_display(&Scene::default(), 88),
+            Action::Brightness(88)
+        ));
+    }
 
     #[test]
     fn interrupted_video_restarts_the_correct_scene_and_backs_off() {
@@ -901,6 +942,7 @@ mod tests {
             },
             buf: vec![0; 4],
             tick: 1,
+            started: false,
             completed_loops: 0,
             queue_depth: 0,
             waiting_since: None,
@@ -916,6 +958,7 @@ mod tests {
                 })
                 .unwrap();
             if video.waiting_since.is_some() {
+                assert!(video.started);
                 assert!(video.deadline >= start + Duration::from_millis(50))
             }
         }

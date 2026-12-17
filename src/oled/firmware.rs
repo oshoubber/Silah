@@ -53,6 +53,8 @@ struct Prepared {
 pub(super) struct Session {
     prepared: Option<Prepared>,
     pub paused: bool,
+    restoring: Option<u32>,
+    checked_startup: bool,
 }
 
 fn unique_path(devices: &[String]) -> io::Result<String> {
@@ -114,6 +116,57 @@ fn compatible(current: u32) -> io::Result<bool> {
     }
 }
 impl Session {
+    fn verified(&mut self, version: u32) -> View {
+        self.paused = false;
+        self.restoring = Some(version);
+        self.checked_startup = true;
+        View::Busy(format!("Verified {version}. Restoring display…"))
+    }
+
+    // One read on the first connection also covers an app relaunch after
+    // a separately completed screen restart. Never interrupt a ZIP check.
+    pub(super) fn check_startup(&mut self, usb: &Usb, view: &Shared) {
+        if self.checked_startup {
+            return;
+        }
+        self.checked_startup = true;
+        let idle = matches!(*view.lock().unwrap(), View::Idle);
+        if idle
+            && let Ok(version) = wire::read_version(usb)
+            && version >= TARGET
+        {
+            let mut state = view.lock().unwrap();
+            if matches!(*state, View::Idle) {
+                *state = self.verified(version);
+            }
+        }
+    }
+
+    pub(super) fn restoring(&self) -> bool {
+        self.restoring.is_some()
+    }
+
+    pub(super) fn display_result(&mut self, view: &Shared, wake: &SyncSender<()>, restored: bool) {
+        let Some(version) = self.restoring.take() else {
+            return;
+        };
+        let result = if restored {
+            View::Done(format!(
+                "Up to date · Firmware {version} verified. Display restored."
+            ))
+        } else {
+            View::Failed(format!(
+                "Firmware {version} verified. Couldn’t restore the display."
+            ))
+        };
+        #[cfg(not(test))]
+        if let View::Done(text) | View::Failed(text) = &result {
+            display_log(text);
+        }
+        *view.lock().unwrap() = result;
+        let _ = wake.try_send(());
+    }
+
     pub fn handle(
         &mut self,
         cmd: Command,
@@ -145,8 +198,8 @@ impl Session {
                     )?;
                     if !compatible(version)? {
                         if self.paused {
-                            self.paused = false;
-                            restore = true
+                            restore = true;
+                            return Ok(self.verified(version));
                         }
                         return Ok(View::Done(format!(
                             "OLED firmware {version} is already up to date."
@@ -186,11 +239,7 @@ impl Session {
                     for _ in 0..30 {
                         thread::sleep(Duration::from_secs(2));
                         if let Ok((_, TARGET)) = connect(&item.path) {
-                            self.paused = false;
-                            display_log("OLED firmware version confirmed after restart");
-                            return Ok(View::Done(format!(
-                                "OLED firmware {TARGET} installed and verified."
-                            )));
+                            return Ok(self.verified(TARGET));
                         }
                     }
                     Err(error("Couldn’t verify the new version."))
@@ -215,6 +264,34 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verification_waits_for_display_restore_and_distinguishes_playback_failure() {
+        for restored in [true, false] {
+            let mut session = Session {
+                paused: true,
+                ..Default::default()
+            };
+            let view = Shared::default();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            *view.lock().unwrap() = session.verified(TARGET);
+            assert!(!session.paused && session.restoring());
+            assert!(view.lock().unwrap().busy());
+            session.display_result(&view, &tx, restored);
+            assert!(rx.try_recv().is_ok());
+            assert!(!session.restoring());
+            session.display_result(&view, &tx, !restored);
+            assert!(rx.try_recv().is_err());
+            match &*view.lock().unwrap() {
+                View::Done(text) if restored => {
+                    assert!(text.contains("Display restored") && text.contains(&TARGET.to_string()))
+                }
+                View::Failed(text) if !restored => {
+                    assert!(text.contains("verified") && text.contains("Couldn’t restore"))
+                }
+                state => panic!("{state:?}"),
+            }
+        }
+    }
     #[test]
     fn firmware_check_uses_the_active_screen_even_when_a_second_open_would_fail() {
         let screen = String::from("streaming");

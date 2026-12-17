@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     oled::{frame, packet, send, timestamp},
-    usb::Usb,
+    usb::{InstallAck, Usb},
 };
 use std::{io, time::Duration};
 
@@ -67,7 +67,8 @@ pub(super) trait Link {
     fn list(&self, dir: &str) -> io::Result<Listing>;
     fn file_size(&self, path: &str) -> io::Result<usize>;
     fn put(&self, path: &str, data: &[u8]) -> io::Result<()>;
-    fn commit(&self) -> io::Result<()>;
+    fn commit(&self) -> io::Result<InstallAck>;
+    fn current_version(&self) -> io::Result<u32>;
     fn restart_screen(&self) -> io::Result<()>;
 }
 
@@ -90,8 +91,11 @@ impl Link for Usb {
         let p = frame(file_header(0x28, path, data.len(), timestamp()), data)?;
         self.exchange_oled(&p, 0x28, 5000).map(drop)
     }
-    fn commit(&self) -> io::Result<()> {
-        send(self, 0x2b, 0, &[]).map(drop)
+    fn commit(&self) -> io::Result<InstallAck> {
+        self.install_oled(&packet(0x2b, 0, &[], false, 0)?)
+    }
+    fn current_version(&self) -> io::Result<u32> {
+        read_version(self)
     }
     fn restart_screen(&self) -> io::Result<()> {
         self.oled_restart(&packet(0x0b, 0, &[], false, 0)?)
@@ -219,8 +223,8 @@ fn verify_size(
     )))
 }
 
-// Never delete the device's existing application. Stop on any missing
-// acknowledgement or incomplete staging list. Never replay commit or reboot.
+// Never delete the device's existing application or replay commit or reboot.
+// Only a new boot flag on the same connection authorizes the restart.
 pub(super) fn transfer(
     link: &impl Link,
     image: &Package,
@@ -273,8 +277,16 @@ pub(super) fn transfer(
     check_tmp(link)?;
     *committed = true;
     progress(format!("Installing {TARGET} on the OLED…"));
-    link.commit()?;
+    let ack = link.commit()?;
+    progress("Checking the OLED installation status…".into());
     wait(Duration::from_secs(5));
+    if ack == InstallAck::TimedOut {
+        // A late 0x2B reply must not be consumed as page one of the listing.
+        // A version query drains it and checks the original screen is responsive.
+        if link.current_version()? != super::SOURCE {
+            return Err(error("The OLED version changed before restart."));
+        }
+    }
     for _ in 0..15 {
         wait(Duration::from_secs(2));
         if contains(&link.list("/tmp")?.files, "ota_boot_set") {
@@ -375,7 +387,8 @@ mod tests {
             let files = match d {
                 "/tmp"
                     if self.fail == "stale"
-                        || (log.iter().any(|s| s == "commit") && self.fail != "timeout") =>
+                        || (log.iter().any(|s| s == "commit")
+                            && !matches!(self.fail, "timeout" | "missing-ack-no-flag")) =>
                 {
                     "ota_boot_set"
                 }
@@ -412,12 +425,23 @@ mod tests {
             }
             Ok(())
         }
-        fn commit(&self) -> io::Result<()> {
+        fn commit(&self) -> io::Result<InstallAck> {
             self.log.borrow_mut().push("commit".into());
-            if self.fail == "commit" {
-                return Err(error("no ack"));
+            match self.fail {
+                "commit" => Err(error("failed write")),
+                "missing-ack" | "missing-ack-no-flag" | "changed" | "offline" => {
+                    Ok(InstallAck::TimedOut)
+                }
+                _ => Ok(InstallAck::Received),
             }
-            Ok(())
+        }
+        fn current_version(&self) -> io::Result<u32> {
+            self.log.borrow_mut().push("version".into());
+            match self.fail {
+                "changed" => Ok(TARGET),
+                "offline" => Err(error("Disconnected")),
+                _ => Ok(super::super::SOURCE),
+            }
         }
         fn restart_screen(&self) -> io::Result<()> {
             self.log.borrow_mut().push("restart".into());
@@ -510,6 +534,10 @@ mod tests {
             "pending",
             "missing",
             "commit",
+            "missing-ack",
+            "missing-ack-no-flag",
+            "changed",
+            "offline",
             "timeout",
             "late",
             "",
@@ -521,9 +549,19 @@ mod tests {
             let mut started = false;
             let result = transfer(&m, &image, &mut started, |_| {}, |_| {});
             let log = m.log.borrow();
-            let success = matches!(fail, "" | "late");
+            let success = matches!(fail, "" | "late" | "missing-ack");
             assert_eq!(result.is_ok(), success, "{fail} {result:?}");
-            assert_eq!(started, success || matches!(fail, "commit" | "timeout"));
+            assert_eq!(
+                started,
+                success
+                    || matches!(
+                        fail,
+                        "commit" | "timeout" | "missing-ack-no-flag" | "changed" | "offline"
+                    )
+            );
+            if fail == "missing-ack" {
+                assert!(log.ends_with(&["commit".into(), "version".into(), "restart".into()]));
+            }
             assert!(log.iter().filter(|s| s.ends_with("ota_config.in")).count() <= 1);
             assert!(log.iter().filter(|s| s.ends_with("part-1")).count() <= 1);
             if matches!(fail, "size-timeout" | "size-config") {

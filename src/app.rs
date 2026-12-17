@@ -1432,7 +1432,9 @@ mod ui_tests {
             View::Failed(
                 "Windows can’t see the OLED. Check its USB connection before updating.".into(),
             ),
-            View::Done("OLED firmware 2026091101 installed and verified.".into()),
+            View::Busy("Verified 2026091101. Restoring display…".into()),
+            View::Done("Up to date · Firmware 2026091101 verified. Display restored.".into()),
+            View::Failed("Firmware 2026091101 verified. Couldn’t restore the display.".into()),
         ] {
             p.app.firmware = phase;
             if p.app.firmware.busy() {

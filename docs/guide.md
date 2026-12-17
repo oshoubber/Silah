@@ -112,7 +112,9 @@ In **Settings → OLED firmware**, choose **Check firmware ZIP**. Silah verifies
 
 **Install firmware…** opens a warning. Choose **Cancel** or press Escape to leave the screen unchanged. Only the red **Install anyway** button pauses playback and starts the update.
 
-This update is highly experimental and could permanently disable the OLED. Physical installation has yet to be verified. Keep power and USB connected throughout. If the result is uncertain, keep power connected and use **Check firmware ZIP** again to read the version. Avoid repeating the installation. If Windows cannot identify the OLED, see [Lian Li’s troubleshooting guide](https://lian-li.com/faq/hydroshift-ii-oled-curved/).
+This update is highly experimental and could permanently disable the OLED. Keep power and USB connected throughout. Silah waits for the screen to confirm installation, restarts only the OLED, checks the running version against the ZIP, and restores the active display layout and brightness. A display error after version verification does not require another installation.
+
+If the result is uncertain, keep power connected and use **Check firmware ZIP** again to read the version. Avoid repeating the installation. If Windows cannot identify the OLED, see [Lian Li’s troubleshooting guide](https://lian-li.com/faq/hydroshift-ii-oled-curved/).
 
 ## Profiles
 
