@@ -22,6 +22,7 @@ mod confirmation;
 mod curve;
 mod dashboard;
 mod devices;
+mod edits;
 mod feedback;
 mod pacing;
 mod preferences;
@@ -61,6 +62,7 @@ pub struct App {
     light: String,
     studio: Studio,
     curve_editor: curve::Editor,
+    edits: edits::Pages,
     presets: presets::Picker,
     layout_due: Option<Instant>,
     profile_name: String,
@@ -283,6 +285,7 @@ impl App {
             light: String::new(),
             studio: Studio::default(),
             curve_editor: curve::Editor::default(),
+            edits: Default::default(),
             presets: Default::default(),
             layout_due: None,
             profile_name,
@@ -405,6 +408,7 @@ impl App {
         let profile = &next.profiles[i];
         next.active_profile_id = Some(profile.id.clone());
         next.state = profile.state.clone();
+        next.rotation.restart(Rotation::now());
         let message = format!("Selected {}", profile.name);
         if self.armed || self.demo {
             // Switching profiles must not commit a pending Windows service change.
@@ -419,6 +423,7 @@ impl App {
                 .insert(self.cfg.profiles[old].id.clone(), self.cfg.state.clone());
         }
         self.cfg.active_profile_id = next.active_profile_id;
+        self.cfg.rotation = next.rotation;
         self.cfg.state = if let Some(mut draft) = self.profile_edits.remove(&next.profiles[i].id) {
             draft.copy_layout(&next.state);
             draft
@@ -429,6 +434,7 @@ impl App {
         self.cfg.normalize_presets();
         self.studio.reset();
         self.curve_editor = curve::Editor::default();
+        self.edits = Default::default();
         self.rename.clear();
         self.status.flash(message);
         ctx.request_repaint();
@@ -456,6 +462,7 @@ impl App {
         let mut display_only;
         let next = if mode == Commit::Display {
             display_only = self.saved.clone();
+            display_only.rotation = next.rotation;
             display_only
                 .display_presets
                 .clone_from(&next.display_presets);
@@ -533,6 +540,7 @@ impl App {
         self.cfg = self.saved.clone();
         self.studio.reset();
         self.curve_editor = curve::Editor::default();
+        self.edits = Default::default();
         self.profile_name = self
             .cfg
             .profiles
@@ -976,6 +984,7 @@ impl eframe::App for App {
             self.status.flash("Refreshing devices and media…");
         }
         self.capture(ctx);
+        self.rotate_display(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         if !self.panel && self.demo && self.capture.is_none() {
@@ -1016,7 +1025,7 @@ impl eframe::App for App {
             }
             let mut content = |ui: &mut Ui| match tab {
                 0 => self.dashboard(ui),
-                1 | 2 => self.devices(ui, tab == 2),
+                1 | 2 => self.editable_page(ui, tab, |app, ui| app.devices(ui, tab == 2)),
                 3 => {
                     let mut error = String::new();
                     let (send, hold, preset_rect) = self.studio.ui(
@@ -1029,6 +1038,13 @@ impl eframe::App for App {
                     );
                     if self.cfg.widgets != self.saved.widgets {
                         self.store_widgets();
+                    }
+                    if self.studio.preset_restored {
+                        self.store_presets(
+                            self.cfg.clone(),
+                            "Display presets restored".into(),
+                            true,
+                        );
                     }
                     if self.studio.layout_edited {
                         self.queue_layout();
@@ -1048,7 +1064,7 @@ impl eframe::App for App {
                         self.status.expect_display();
                     }
                 }
-                _ => self.settings(ui),
+                _ => self.editable_page(ui, tab, Self::settings),
             };
             if (tab == 4 && body.height() >= 462.) || (tab == 3 && body.height() >= 460.) {
                 content(&mut page);
@@ -1286,7 +1302,7 @@ mod ui_tests {
                         app.studio
                             .ui(ui, &mut app.cfg, &app.data, true, false, &mut String::new());
                     } else {
-                        app.devices(ui, tab == 2);
+                        app.editable_page(ui, tab, |app, ui| app.devices(ui, tab == 2));
                     }
                 });
             });
@@ -1677,6 +1693,72 @@ mod ui_tests {
         p.cycle(1, vec![key(Key::Enter)]);
         assert!(p.app.rename.is_empty());
         assert_eq!(p.app.cfg.state.fan_aliases[PUMP], "Pump A");
+    }
+    #[test]
+    fn history_shortcuts_are_per_page_and_dont_send_or_save() {
+        let mut p = Preview::new();
+        let key = |redo| {
+            vec![Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    command: true,
+                    shift: redo,
+                    ..Default::default()
+                },
+            }]
+        };
+        let original = p.app.cfg.clone();
+        p.click(1, 800., 165.);
+        let grip = p.thumb.unwrap();
+        p.drag(1, grip, grip + vec2(160., 0.));
+        let speed = p.app.cfg.state.fan_assignments[PUMP];
+        p.click(2, 916., 164.);
+        let light = p.app.cfg.state.lighting_assignments[RING].clone();
+        p.click(3, 97., 212.);
+        p.click(3, 158., 635.);
+        let layers = p.app.cfg.state.display_composition.layers.len();
+        assert_eq!(layers, 7);
+        p.cycle(1, key(false));
+        assert_eq!(p.app.cfg.state.fan_assignments[PUMP].static_duty, 45.);
+        assert_eq!(p.app.cfg.state.fan_assignments[PUMP].mode, 1);
+        assert_eq!(p.app.cfg.state.lighting_assignments[RING], light);
+        assert_eq!(p.app.cfg.state.display_composition.layers.len(), layers);
+        p.cycle(3, key(false));
+        assert_eq!(p.app.cfg.state.display_composition.layers.len(), layers - 1);
+        p.cycle(2, key(false));
+        assert_eq!(
+            p.app.cfg.state.lighting_assignments,
+            original.state.lighting_assignments
+        );
+        p.cycle(1, key(true));
+        p.cycle(2, key(true));
+        p.cycle(3, key(true));
+        assert_eq!(p.app.cfg.state.fan_assignments[PUMP], speed);
+        assert_eq!(p.app.cfg.state.lighting_assignments[RING], light);
+        assert_eq!(p.app.cfg.state.display_composition.layers.len(), layers);
+        assert_eq!(p.app.live, original.state);
+        assert_eq!(p.app.saved, original);
+    }
+    #[test]
+    fn display_power_and_brightness_share_the_layer_timeline() {
+        let mut p = Preview::new();
+        let original = p.app.cfg.state.clone();
+        p.cycle(3, vec![]);
+        let thumb = p.thumb.unwrap();
+        p.drag(3, thumb, thumb - vec2(70., 0.));
+        let changed = p.app.cfg.state.screen_brightness;
+        assert!(changed < original.screen_brightness);
+        p.click(3, 45., 60.);
+        assert_ne!(p.app.cfg.state.display_enabled, original.display_enabled);
+        p.click(3, 815., 144.);
+        assert_eq!(p.app.cfg.state.screen_brightness, changed);
+        assert_eq!(p.app.cfg.state.display_enabled, original.display_enabled);
+        p.click(3, 815., 144.);
+        assert_eq!(p.app.cfg.state, original);
     }
     #[test]
     fn cooling_and_lighting_edit_only_the_draft() {

@@ -1,5 +1,6 @@
 use super::*;
 use std::fmt::Write;
+mod clocks;
 
 const ICONS: [&str; 3] = [
     "M-5 -5H5V5H-5ZM-2 -2H2V2H-2ZM-2 -7V-5M2 -7V-5M-2 5V7M2 5V7M-7 -2H-5M-7 2H-5M5 -2H7M5 2H7",
@@ -218,12 +219,38 @@ pub(crate) fn widget_image(
     s: &Snapshot,
     scale: f32,
 ) -> io::Result<RgbaImage> {
+    let mut image = widget_texture(w, font, s, scale)?;
+    // Fade the finished artwork once, including overlapping text and frame.
+    // RGBA here is straight alpha. The editor tints its cached texture instead.
+    let alpha = u16::from(w.alpha());
+    if alpha < 255 {
+        for pixel in image.pixels_mut() {
+            pixel[3] = ((u16::from(pixel[3]) * alpha + 127) / 255) as u8;
+        }
+    }
+    Ok(image)
+}
+
+pub(crate) fn widget_texture(
+    w: &Widget,
+    font: &str,
+    s: &Snapshot,
+    scale: f32,
+) -> io::Result<RgbaImage> {
     let (width, height) = w.size();
     let scale = scale.clamp(0.5, w.max_scale());
     let mut svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" fill="none" stroke-linejoin="round" stroke-linecap="round">"#
     );
     let mut runs = Vec::with_capacity(w.slots.len() * 2);
+    if w.is_clock() {
+        clocks::face(w, font, local_minute(), &mut svg, &mut runs);
+        let mut img = rasterize(svg, runs, width, height, scale)?;
+        if w.style == FLIP {
+            clocks::fold(&mut img, w, scale);
+        }
+        return Ok(img);
+    }
     plate(w, &mut svg);
     for (i, slot) in w.slots.iter().enumerate() {
         let (x, y, space) = reading_layout(w, i);
@@ -285,12 +312,12 @@ pub(crate) fn widget_image(
                 49.,
             ),
             _ => (
-                -27.,
-                -29.,
-                if w.icons { -15. } else { -33. },
-                -29.,
+                -26.,
                 -33.,
-                if w.icons || w.labels { -8. } else { -14. },
+                if w.icons { -12. } else { -35. },
+                -33.,
+                -33.,
+                if w.icons || w.labels { -6. } else { -14. },
                 30.,
                 66.,
             ),
@@ -300,6 +327,8 @@ pub(crate) fn widget_image(
                 // Equalize the narrower drop and the shorter graphics card.
                 let scale = if w.labels { 1.25 + 0.19 * space } else { 2.1 };
                 scale * [1., 1.07, 1.1][idx]
+            } else if w.style == PULSE {
+                [1.32, 1.45, 1.32][idx]
             } else {
                 0.86
             };
@@ -310,6 +339,7 @@ pub(crate) fn widget_image(
             // units of clearance even when LIQUID fills the entire line.
             let (size, max_width) = match w.style {
                 RELIC => (if w.icons { 19. } else { 22. }, 60.),
+                PULSE => (17., if w.icons { 51. } else { 70. }),
                 ORBIT => (9.5, 42.),
                 _ => (11., 55.),
             };
@@ -342,6 +372,16 @@ pub(crate) fn widget_image(
         });
         svg.push_str("</g>");
     }
+    rasterize(svg, runs, width, height, scale)
+}
+
+fn rasterize(
+    mut svg: String,
+    runs: Vec<Run<'_>>,
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> io::Result<RgbaImage> {
     svg.push_str("</svg>");
     let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &Default::default())
         .map_err(io::Error::other)?;
@@ -369,6 +409,93 @@ pub(crate) fn widget_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overall_opacity_fades_every_style_without_repainting_its_background() {
+        let legacy: Widget = serde_json::from_str(r#"{"Style":3,"Opacity":42}"#).unwrap();
+        assert_eq!((legacy.widget_opacity, legacy.opacity), (100, 42));
+        let sample = Snapshot {
+            cpu: Some(58.),
+            ..Default::default()
+        };
+        for style in RELIC..=CREST {
+            let mut spec = Widget::new(style, 1);
+            spec.opacity = 42;
+            spec.widget_opacity = 50;
+            let json = serde_json::to_vec(&spec).unwrap();
+            let restored: Widget = serde_json::from_slice(&json).unwrap();
+            assert_eq!(spec, restored);
+            let font = Widget::font(style);
+            let faded = widget_image(&restored, font, &sample, 1.).unwrap();
+            assert_eq!(faded.pixels().map(|p| p[3]).max(), Some(128));
+            if !spec.is_clock() {
+                let full = widget_texture(&spec, font, &sample, 1.).unwrap();
+                for (before, after) in full.pixels().zip(faded.pixels()) {
+                    assert_eq!(before.0[..3], after.0[..3]);
+                    assert_eq!(
+                        after[3],
+                        (u16::from(before[3]) * 128 + 127).div_euclid(255) as u8
+                    );
+                }
+            }
+            spec.widget_opacity = 0;
+            assert!(
+                widget_image(&spec, font, &sample, 1.)
+                    .unwrap()
+                    .pixels()
+                    .all(|p| p[3] == 0)
+            );
+        }
+    }
+
+    #[test]
+    fn clocks_and_pulse_render_in_both_orientations() {
+        let mut board = RgbaImage::from_pixel(1280, 900, Rgba([19, 28, 34, 255]));
+        let mut data = Snapshot {
+            cpu: Some(58.),
+            liquid: Some(29.),
+            gpu: Some(46.),
+            ..Default::default()
+        };
+        data.trends = (0..=30)
+            .map(|i| TemperatureSample {
+                ms: i * 1000,
+                values: [
+                    Some(56. + (i % 6) as f32),
+                    Some(28. + (i % 2) as f32),
+                    Some(42. + (i % 7) as f32),
+                ],
+            })
+            .collect();
+        for style in FLIP..=CREST {
+            let mut spec = Widget::new(style, 1);
+            let x = 20 + i64::from(style - FLIP) * 420;
+            for layout in 0..2 {
+                spec.layout = layout;
+                spec.clock_24h = layout == 1;
+                let face = widget_image(&spec, Widget::font(style), &data, 2.).unwrap();
+                assert_eq!(
+                    face.dimensions(),
+                    if layout == 0 { (400, 200) } else { (200, 400) }
+                );
+                assert!(face.pixels().any(|p| p[0] > 150 && p[3] > 220));
+                imageops::overlay(
+                    &mut board,
+                    &face,
+                    x + 100 * i64::from(layout),
+                    12 + 213 * i64::from(layout),
+                );
+            }
+        }
+        let mut pulse = Widget::new(PULSE, 3);
+        pulse.layout = 1;
+        let img = widget_image(&pulse, Widget::font(PULSE), &data, 2.14757).unwrap();
+        assert_eq!(img.dimensions(), (627, 215));
+        imageops::overlay(&mut board, &img, 326, 656);
+        if let Some(path) = std::env::var_os("SILAH_WIDGET_PROOF") {
+            board.save(path).unwrap();
+        }
+    }
 
     #[test]
     fn relic_centers_outer_readings_in_the_available_space() {

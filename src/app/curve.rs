@@ -1,81 +1,28 @@
 use super::*;
-use std::collections::{BTreeSet, VecDeque};
-
-enum Edit {
-    Points(Vec<Point>),
-    Source(String, u8),
-}
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct Editor {
     selected: BTreeSet<usize>,
-    undo: VecDeque<Edit>,
     origin: Vec<Point>,
-    recorded: bool,
 }
 
 impl Editor {
-    fn record(&mut self, edit: Edit) {
-        self.undo.push_back(edit);
-        if self.undo.len() > 50 {
-            self.undo.pop_front();
-        }
-    }
-
-    fn undo(&mut self, output: &str, f: &mut Fan, points: &mut Vec<Point>) {
-        // Only the points are shared. Never undo an unseen output's sensor.
-        let Some(index) = self.undo.iter().rposition(|edit| match edit {
-            Edit::Points(_) => true,
-            Edit::Source(id, _) => id == output,
-        }) else {
-            return;
-        };
-        match self.undo.remove(index).unwrap() {
-            Edit::Points(old) => {
-                *points = old;
-                self.selected.clear();
-            }
-            Edit::Source(_, source) => f.source = source,
-        }
-    }
-
     pub(super) fn ui(
         &mut self,
         ui: &mut Ui,
-        output: &str,
         f: &mut Fan,
         points: &mut Vec<Point>,
         data: &Snapshot,
     ) {
-        let source = f.source;
         self.selected.retain(|&i| i < points.len());
         let (held, pressed) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed()));
-        // Recompute each drag from the initial curve. Neighbors pushed out of
-        // the way recover their original speeds when the pointer moves back.
+        // Recompute each drag from the initial curve. History belongs to Cooling
+        // so a curve edit and a mode change undo in chronological order.
         if !held || pressed || self.origin.len() != points.len() {
             self.origin.clone_from(points);
-            self.recorded = false;
         }
         self.controls(ui, f, points, data);
-        if source != f.source {
-            self.record(Edit::Source(output.to_owned(), source));
-        }
-        if self.origin != *points && !self.recorded {
-            self.record(Edit::Points(self.origin.clone()));
-            self.recorded = held;
-        } else if self.recorded && self.origin == *points {
-            self.undo.pop_back();
-            self.recorded = false;
-        }
-        if !held
-            && ui.is_enabled()
-            && !ui.ctx().text_edit_focused()
-            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z))
-        {
-            self.undo(output, f, points);
-            Popup::close_all(ui.ctx());
-            ui.ctx().request_repaint();
-        }
     }
 
     fn select(&mut self, index: usize, extend: bool) {
@@ -271,18 +218,14 @@ impl Editor {
                     ui.set_min_width(88.);
                     let mut point = points[i];
                     let temperature = ui.add(
-                        DragValue::new(&mut point.temperature)
-                            .speed(0.1)
+                        fine_number(ui, &mut point.temperature, 1.)
                             .max_decimals(0)
-                            .update_while_editing(false)
                             .range(0.0..=120.)
                             .suffix(" °C"),
                     );
                     let speed = ui.add(
-                        DragValue::new(&mut point.duty)
-                            .speed(0.1)
+                        fine_number(ui, &mut point.duty, 1.)
                             .max_decimals(0)
-                            .update_while_editing(false)
                             .range(20.0..=100.)
                             .suffix("%"),
                     );
@@ -417,12 +360,9 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct Panel {
         ctx: Context,
-        editor: Editor,
-        fan: Fan,
-        points: Vec<Point>,
+        app: App,
         labels: BTreeMap<String, Pos2>,
         dots: Vec<Pos2>,
     }
@@ -430,9 +370,19 @@ mod tests {
     impl Panel {
         fn new() -> Self {
             let mut panel = Self {
-                points: balanced(),
-                ..Default::default()
+                ctx: Context::default(),
+                app: App::new(true, None),
+                labels: Default::default(),
+                dots: vec![],
             };
+            panel.app.fan = PUMP.into();
+            panel
+                .app
+                .cfg
+                .state
+                .fan_assignments
+                .insert(PUMP.into(), Fan::default());
+            panel.app.cfg.state.radiator.source = 2;
             theme(&panel.ctx);
             panel.frame(vec![], Modifiers::NONE);
             panel
@@ -447,17 +397,19 @@ mod tests {
                 |ui| {
                     ui.input_mut(|input| input.modifiers = modifiers);
                     CentralPanel::no_frame().show(ui, |ui| {
-                        self.editor.ui(
-                            ui,
-                            PUMP,
-                            &mut self.fan,
-                            &mut self.points,
-                            &Snapshot {
-                                liquid: Some(29.),
-                                cpu: Some(45.),
-                                ..Default::default()
-                            },
-                        );
+                        self.app.editable_page(ui, 1, |app, ui| {
+                            let s = &mut app.cfg.state;
+                            app.curve_editor.ui(
+                                ui,
+                                s.fan_assignments.get_mut(PUMP).unwrap(),
+                                &mut s.curve,
+                                &Snapshot {
+                                    liquid: Some(29.),
+                                    cpu: Some(45.),
+                                    ..Default::default()
+                                },
+                            );
+                        });
                     });
                 },
             );
@@ -538,65 +490,65 @@ mod tests {
         let mut p = Panel::new();
         p.click(p.dots[1], PointerButton::Primary, Modifiers::NONE);
         p.click(p.dots[3], PointerButton::Primary, Modifiers::SHIFT);
-        assert_eq!(p.editor.selected, BTreeSet::from([1, 3]));
+        assert_eq!(p.app.curve_editor.selected, BTreeSet::from([1, 3]));
         p.drag(p.dots[3], vec2(23., -38.));
         assert_eq!(
-            p.points[1],
+            p.app.cfg.state.curve[1],
             Point {
                 temperature: 29.,
                 duty: 42.
             }
         );
         assert_eq!(
-            p.points[3],
+            p.app.cfg.state.curve[3],
             Point {
                 temperature: 40.,
                 duty: 72.
             }
         );
-        assert_eq!(p.editor.undo.len(), 1);
+        assert_eq!(p.app.edits.cooling_count(), 1);
         p.undo();
-        assert_eq!(p.points, balanced());
+        assert_eq!(p.app.cfg.state.curve, balanced());
         p.button("+  Add point");
-        assert_eq!(&p.points[..6], &balanced());
+        assert_eq!(&p.app.cfg.state.curve[..6], &balanced());
         assert_eq!(
-            p.points[6],
+            p.app.cfg.state.curve[6],
             Point {
                 temperature: 53.,
                 duty: 100.
             }
         );
         p.button("Reset");
-        assert_eq!(p.points, balanced());
+        assert_eq!(p.app.cfg.state.curve, balanced());
         p.undo();
-        assert_eq!(p.points.len(), 7);
+        assert_eq!(p.app.cfg.state.curve.len(), 7);
         p.undo();
-        assert_eq!(p.points, balanced());
-        p.points.last_mut().unwrap().temperature = 119.;
+        assert_eq!(p.app.cfg.state.curve, balanced());
+        p.app.cfg.state.curve.last_mut().unwrap().temperature = 119.;
         p.button("+  Add point");
-        assert_eq!(p.points[6].temperature, 120.);
+        assert_eq!(p.app.cfg.state.curve[6].temperature, 120.);
         p.button("+  Add point");
-        assert_eq!(p.points.len(), 7);
+        assert_eq!(p.app.cfg.state.curve.len(), 7);
     }
 
     #[test]
-    fn popup_drags_move_one_unit_per_ten_points_and_remove_is_undoable() {
+    fn popup_drags_move_one_unit_per_twenty_points_and_remove_is_undoable() {
         let mut p = Panel::new();
         p.click(p.dots[2], PointerButton::Secondary, Modifiers::NONE);
         // Allow for the drag threshold before egui starts tracking movement.
-        p.drag(p.labels["34"], vec2(13., 0.));
-        assert_eq!(p.points[2].temperature, 35.);
-        p.drag(p.labels["44"], vec2(13., 0.));
-        assert_eq!(p.points[2].duty, 45.);
-        let changed = p.points.clone();
+        p.drag(p.labels["34"], vec2(23., 0.));
+        assert_eq!(p.app.cfg.state.curve[2].temperature, 35.);
+        p.drag(p.labels["44"], vec2(23., 0.));
+        assert_eq!(p.app.cfg.state.curve[2].duty, 45.);
+        let changed = p.app.cfg.state.curve.clone();
         p.button("Remove");
-        assert_eq!(p.points.len(), 5);
+        assert_eq!(p.app.cfg.state.curve.len(), 5);
         p.undo();
-        assert_eq!(p.points, changed);
+        assert_eq!(p.app.cfg.state.curve, changed);
         p.undo();
-        assert_eq!(p.points[2].duty, 44.);
+        assert_eq!(p.app.cfg.state.curve[2].duty, 44.);
         p.undo();
-        assert_eq!(p.points, balanced());
+        assert_eq!(p.app.cfg.state.curve, balanced());
     }
 
     #[test]
@@ -608,8 +560,8 @@ mod tests {
         assert!(p.ctx.text_edit_focused());
         p.frame(vec![Event::Text("25".into())], Modifiers::NONE);
         p.undo();
-        assert_eq!(p.points.len(), 7);
-        assert_eq!(p.editor.undo.len(), 1);
+        assert_eq!(p.app.cfg.state.curve.len(), 7);
+        assert_eq!(p.app.edits.cooling_count(), 1);
         let key = |key, modifiers| Event::Key {
             key,
             physical_key: None,
@@ -621,10 +573,10 @@ mod tests {
         p.frame(vec![Event::Text("25".into())], Modifiers::NONE);
         p.frame(vec![key(Key::Enter, Modifiers::NONE)], Modifiers::NONE);
         p.frame(vec![], Modifiers::NONE);
-        assert!(p.points[..4].iter().all(|p| p.duty == 25.));
+        assert!(p.app.cfg.state.curve[..4].iter().all(|p| p.duty == 25.));
         p.undo();
-        assert_eq!(p.points[..6], balanced());
-        assert_eq!(p.points.len(), 7);
+        assert_eq!(p.app.cfg.state.curve[..6], balanced());
+        assert_eq!(p.app.cfg.state.curve.len(), 7);
     }
 
     #[test]
@@ -632,16 +584,14 @@ mod tests {
         let mut p = Panel::new();
         p.button("+  Add point");
         p.button("CPU");
-        assert_eq!(p.fan.source, 1);
-        let mut other = Fan {
-            source: 2,
-            ..Default::default()
-        };
-        p.editor.undo(RAD, &mut other, &mut p.points);
-        assert_eq!(other.source, 2);
-        assert_eq!(p.points, balanced());
+        assert_eq!(p.app.cfg.state.fan_assignments[PUMP].source, 1);
+        p.app.fan = RAD.into();
         p.undo();
-        assert_eq!(p.fan.source, 0);
+        assert_eq!(p.app.fan, PUMP);
+        assert_eq!(p.app.cfg.state.radiator.source, 2);
+        assert_eq!(p.app.cfg.state.fan_assignments[PUMP].source, 0);
+        p.undo();
+        assert_eq!(p.app.cfg.state.curve, balanced());
     }
     #[test]
     fn curve_handles_cover_all_segments_at_both_edges_and_joins() {

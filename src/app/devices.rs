@@ -360,7 +360,7 @@ impl App {
                 segments(ui, &mut s.radiator.mode, &["Motherboard", "Fixed speed", "Temperature curve"]);
                 match s.radiator.mode {
                     1 => slider(ui, "Fan speed", &mut s.radiator.static_duty, 30.0..=100., 1., "%"),
-                    2 => self.curve_editor.ui(ui, RAD, &mut s.radiator, &mut s.curve, &self.data),
+                    2 => self.curve_editor.ui(ui, &mut s.radiator, &mut s.curve, &self.data),
                     _ => sub(ui, "Use Identify to hear which fans each header runs. Each test lasts five seconds."),
                 }
             });
@@ -494,8 +494,7 @@ impl App {
                 &["Device default", "Fixed speed", "Temperature curve"],
             );
             if f.mode == 2 {
-                self.curve_editor
-                    .ui(ui, id, &mut f, &mut s.curve, &self.data);
+                self.curve_editor.ui(ui, &mut f, &mut s.curve, &self.data);
             } else {
                 let height = (r.height() - 272.).clamp(126., 242.);
                 fixed_controls(ui, height, item, &mut f, self.logo.as_ref().unwrap().id());

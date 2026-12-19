@@ -5,7 +5,10 @@ pub const RELIC: u8 = 0;
 pub const SPINE: u8 = 1;
 pub const ORBIT: u8 = 2;
 pub const PULSE: u8 = 3;
-pub const STYLES: [&str; 4] = ["Relic", "Spine", "Orbit", "Pulse"];
+pub const FLIP: u8 = 4;
+pub const HALO: u8 = 5;
+pub const CREST: u8 = 6;
+pub const STYLES: [&str; 7] = ["Relic", "Spine", "Orbit", "Pulse", "Flip", "Halo", "Crest"];
 pub const SENSORS: [&str; 3] = ["CPU", "Liquid", "GPU"];
 pub const MAX_SLOTS: usize = 8;
 
@@ -54,8 +57,12 @@ pub struct Slot {
 
 impl Slot {
     pub fn new(sensor: u8, style: u8) -> Self {
-        let color = if style == RELIC {
+        let color = if matches!(style, RELIC | CREST) {
             "#E8BD80"
+        } else if style == HALO {
+            "#58E9CE"
+        } else if style == FLIP {
+            "#90C7FF"
         } else {
             ["#FFB46C", "#78E1FF", "#CCB0FF"][sensor as usize]
         };
@@ -75,11 +82,14 @@ pub struct Widget {
     pub layout: u8,
     pub scale: f32,
     pub gap: u8,
+    // Older presets store the background alone under "Opacity".
     pub opacity: u8,
+    pub widget_opacity: u8,
     pub icons: bool,
     pub labels: bool,
     pub units: u8,
     pub seconds: u8,
+    pub clock_24h: bool,
 }
 
 impl Default for Widget {
@@ -89,7 +99,14 @@ impl Default for Widget {
 }
 
 impl Widget {
+    pub fn alpha(&self) -> u8 {
+        ((u16::from(self.widget_opacity.min(100)) * 255 + 50) / 100) as u8
+    }
+    pub fn is_clock(&self) -> bool {
+        matches!(self.style, FLIP..=CREST)
+    }
     pub fn new(style: u8, count: usize) -> Self {
+        let count = if style >= FLIP { 1 } else { count };
         Self {
             style,
             slots: (0..count.clamp(1, MAX_SLOTS))
@@ -97,18 +114,21 @@ impl Widget {
                 .collect(),
             layout: 0,
             scale: 3.,
-            gap: [12, 22, 22, 17][style as usize],
+            gap: [12, 22, 22, 17, 0, 0, 0][style as usize],
             opacity: 86,
+            widget_opacity: 100,
             icons: true,
             labels: true,
             units: 0,
             seconds: 30,
+            clock_24h: false,
         }
     }
     pub fn normalize(&mut self) {
-        self.style = self.style.min(PULSE);
-        self.layout = self.layout.min(2);
-        self.slots.truncate(MAX_SLOTS);
+        self.style = self.style.min(CREST);
+        self.layout = self.layout.min(if self.is_clock() { 1 } else { 2 });
+        self.slots
+            .truncate(if self.is_clock() { 1 } else { MAX_SLOTS });
         if self.slots.is_empty() {
             self.slots.push(Slot::new(0, self.style));
         }
@@ -117,12 +137,13 @@ impl Widget {
             slot.limit = slot.limit.clamp(30, 125);
         }
         self.opacity = self.opacity.min(100);
+        self.widget_opacity = self.widget_opacity.min(100);
         self.gap = self.gap.min(48);
         self.seconds = self.seconds.clamp(5, 60);
         self.units = self.units.min(2);
     }
     pub fn font(style: u8) -> &'static str {
-        if style == RELIC {
+        if matches!(style, RELIC | CREST) {
             "Georgia"
         } else {
             "Segoe UI Bold"
@@ -149,6 +170,13 @@ impl Widget {
         84. + self.gap as f32
     }
     pub fn size(&self) -> (f32, f32) {
+        if self.is_clock() {
+            return if self.layout == 1 {
+                (100., 200.)
+            } else {
+                (200., 100.)
+            };
+        }
         let (cols, rows) = self.grid();
         let (w, h) = match self.style {
             RELIC => (92., 124.),
@@ -175,6 +203,9 @@ impl Widget {
         (2288. / w).min(1080. / h).min(10.)
     }
     pub fn signature(&self, s: &Snapshot) -> String {
+        if self.is_clock() {
+            return clock();
+        }
         if self.style == PULSE {
             return s.sample.to_string();
         }

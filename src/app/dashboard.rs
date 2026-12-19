@@ -405,6 +405,8 @@ impl App {
                         });
                         cfg.active_profile_id = Some(id);
                         self.curve_editor = curve::Editor::default();
+                        self.edits = Default::default();
+                        self.studio.reset();
                         self.profile_edit = false;
                     }
                     if self.renaming
@@ -430,6 +432,8 @@ impl App {
                         cfg.profiles.remove(i);
                         cfg.active_profile_id = None;
                         self.curve_editor = curve::Editor::default();
+                        self.edits = Default::default();
+                        self.studio.reset();
                         self.delete = false;
                     } else {
                         ui.label(format!("Delete {}?", cfg.profiles[i].name));

@@ -79,22 +79,31 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 - The floppy disk beside the picker saves the current preset. With no preset selected, it lets you name the current canvas. **Save profile** remembers the selected preset, layout, brightness and other settings for this profile. Use **Undo** to recover edits after switching.
 - Drop media onto the canvas or choose **Add layer**. Drag layers to move them. Clock, CPU, GPU and liquid temperature boxes fit their readings automatically. Drag anywhere in a box to move it and change its font size in the Inspector. Drag rows in **Layers** to change the stacking order.
 - Select a temperature layer and choose **CPU**, **GPU** or **Liquid** under **Temperature sensor** in the Inspector. Changing a copied reading updates its default layer name and preserves custom names.
-- Click the **Color** swatch to choose a hue and shade. Drag the **Opacity** percentage to adjust it, or click it and type a value from 0% (transparent) to 100% (opaque).
+- Click the **Color** swatch to choose a hue and shade. Use the **Opacity** slider to fade a layer from 100% (opaque) to 0% (transparent).
+- Font size uses a 572 × 270 design canvas. Hover over the font size for its OLED equivalent. Resizing the editor changes only the preview scale.
+- In **Position**, drag **X** or **Y** for small adjustments or click a coordinate to type it. Shapes and SVGs have a matching **W** and **H** row for width and height.
 - Drag the corner of manual text to change the font size. Hold **Shift** while resizing an ellipse or rectangle for a perfect circle or square. Drag a layer or group near the center of another object, either screen or the full canvas to snap to its guides.
 - Use **← ↑ ↓ →** to move the selection by one OLED pixel, or hold **Shift** for ten. Each group has a single center for snapping and guides.
 - Drop a layer onto a group heading or between its indented rows to join it. Drop it outside the group to detach it. Select the group heading to rename it in the Inspector. Drag the heading to move the whole group.
-- For text, clocks and live readings, open **Typeface** to search installed Windows font families. Use ↑ and ↓ to preview each font on the selected layer. Click or press Enter to keep it, or Escape to cancel. Reopen the list after installing a font.
+- For text, clocks and live readings, open **Typeface** to search installed Windows font families. ↑ and ↓ select the font immediately. Click away to keep it or press Escape to restore the original. Reopen the list after installing a font.
 - Shift-click a grouped item on the canvas or in Layers to add or remove its entire group from the selection. Ctrl-click toggles individual layers. A plain click selects a group, then another click selects its member. Click a group heading to fold or expand it. Drag it or use the arrow buttons at the bottom of Layers to reorder it.
 - **Front** moves the selected media to the flat screen. **Curve** moves it to the curved side. **Both** spans the two screens with one continuous image. Switching placement keeps your zoom and pan. Use **Add layer** to bring in another file.
 - Scroll over selected media to zoom from 1× to 20× around the pointer. Drag to pan even at 1×. **Center** preserves zoom and **Reset** restores the original framing. Videos and GIFs loop as you edit. Switching tabs or leaving Silah pauses the preview.
 - With no selected media under the pointer, scrolling targets the top layer. It changes the size of manual text or resizes a shape around its center. One continuous scroll gesture takes one **Undo**.
 - Choose **Send to display** to send the layout without changing the saved profile. Hold the screen position buttons to move the panel. Text rendering may differ slightly from the preview.
 
-### Temperature widgets
+### Rotating presets
+
+Open **Dashboard → Display presets**. Choose **Cycle** for gallery order or **Random** for a different preset each time. Enter the interval in hours, such as `0.5` for 30 minutes. Choosing a preset manually restarts the interval. Rotation runs in the tray and skips empty presets. It pauses while the display is off or the selected preset has unsaved edits. Choose **Off** to stop it.
+
+### Clock and temperature widgets
+
+Choose **Add layer → Widgets → Clocks**, then **Horizontal** or **Vertical**. **Flip** uses split panels, **Halo** tracks the hour and minute with rings, and **Crest** uses an ornamental frame. The Inspector lets you change the layout, 12- or 24-hour format, accent, scale, background and typeface.
 
 Choose **Add layer → Widgets**, pick **Single**, **Pair** or **Trio**, then click a design. **Relic** frames the readings in gold, **Spine** uses a colored rail, **Orbit** shows dials and **Pulse** plots recent temperatures. Pulse builds its history as Silah collects readings.
 
 - In the Inspector, select a reading to change its sensor, color or dial maximum. Use **+ Add**, **Up**, **Down** and **Remove** to arrange up to eight readings in a column, row or grid.
+- The **Opacity** slider sits between **Scale** and **Background**. It fades the entire widget. **Background** adjusts only the panel behind the readings or clock.
 - Drag the widget to move it. Scroll over it or drag its corner to scale it. **Ungroup into layers** gives each reading its own independently editable widget.
 - Select a widget or a group and choose **Save as widget**. Find it under **My widgets** in the gallery. Each copy can be edited independently.
 
@@ -122,6 +131,12 @@ Selecting a profile immediately applies its saved settings. **Save profile** or 
 
 Switching profiles keeps unfinished edits for the session. Returning to a profile applies its saved settings and reopens its draft in the editor. **Revert** discards the current edits. Exiting Silah completely discards all unsaved drafts.
 
+## Editing controls
+
+- **Ctrl+Z** undoes and **Ctrl+Shift+Z** or **Ctrl+Y** redoes on the current screen. Cooling, Lighting, Display and Settings each keep up to 50 edits while the editor is open. Dashboard has no edit history. Switching profiles or reverting clears the histories. In a text field the shortcuts edit the text.
+- A slider thumb follows the pointer directly. For finer adjustments, drag the number beside the slider or click it to type an exact value. Each drag counts as one edit.
+- Undo changes the editor. Use **Apply** for speeds or **Send to display** for the OLED. Windows startup, daily update checks and library edits retain their usual immediate behavior. Undo cannot reverse an installation, firmware update or physical screen movement.
+
 ## Tray and startup
 
 Closing the editor after taking control leaves Silah running in the tray. Click the tray icon to reopen it or right-click for **Exit Silah**. If Windows cannot add the icon, the editor stays on the taskbar.
@@ -132,6 +147,8 @@ Closing the editor after taking control leaves Silah running in the tray. Click 
 
 Silah saves settings in `%LOCALAPPDATA%\Silah\rust.json` and keeps a backup in `rust.bak`. It can import the previous app’s `settings.json` or `settings.json.bak` without changing them.
 
-Silah copies imported videos, GIFs, images and SVGs into `%LOCALAPPDATA%\Silah\Media` without re-encoding them. Identical files of the same type share one copy. Wait for **Copying media…** to finish and save the preset or profile before removing the original. Silah also copies accessible media from older layouts when it opens them. If an old file is missing, restore it or add it again before saving.
+Silah copies imported videos, GIFs, images and SVGs into `%LOCALAPPDATA%\Silah\Media` without re-encoding them. Identical files of the same type share one copy. For supported single-video MP4, M4V and MOV files, new copies omit audio and embedded cover art. Silah keeps the encoded video and its timing intact. Other files are copied in full. Existing library copies stay unchanged.
+
+Wait for **Copying media…** to finish and save the preset or profile. Keep the original if you want the sound or cover art later. Silah also copies accessible media from older layouts when it opens them. If an old file is missing, restore it or add it again before saving.
 
 Keep the **Media** folder with your settings when backing up Silah. You can clear `%LOCALAPPDATA%\Silah\rust-cache` while the app is closed. Removing a layer leaves the library copy available for other profiles, presets and backups.

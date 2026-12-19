@@ -10,6 +10,9 @@ pub(super) struct Editor {
     pub install: bool,
 }
 impl Editor {
+    pub(super) fn automatic(&self) -> bool {
+        self.view.automatic
+    }
     pub fn open(&self) -> bool {
         self.view.phase.busy() || self.error.is_some()
     }
@@ -103,15 +106,21 @@ impl App {
             self.begin_update();
         }
     }
+    pub(super) fn set_automatic_updates(&mut self, on: bool) {
+        self.updater.view.automatic = on;
+        if !self.demo {
+            runtime::request(Request::Updater(UpdateAction::Auto(on)));
+        }
+    }
     pub(super) fn update_settings(&mut self, ui: &mut Ui) {
         if !self.panel {
             return;
         }
-        let v = &self.updater.view;
-        let mut on = v.automatic;
+        let mut on = self.updater.automatic();
         if control(ui, &mut on, "Check for updates daily").changed() {
-            runtime::request(Request::Updater(UpdateAction::Auto(on)));
+            self.set_automatic_updates(on);
         }
+        let v = &self.updater.view;
         if let Some(version) = &v.version
             && primary(ui, &format!("Update available · v{version}")).clicked()
         {

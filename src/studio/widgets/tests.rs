@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn opacity_drag_reuses_the_widget_texture() {
+    let ctx = Context::default();
+    let mut editor = Editor::default();
+    let mut spec = Design::new(PULSE, 3);
+    let mut previous = None;
+    for opacity in [100, 41, 0, 84] {
+        spec.widget_opacity = opacity;
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            let r = Rect::from_min_size(pos2(10., 10.), vec2(90., 302.));
+            editor.paint(
+                ui.painter(),
+                0,
+                r,
+                &spec,
+                "Segoe UI Bold",
+                &Snapshot::default(),
+            );
+        });
+        let id = editor.textures[&0].texture.id();
+        if let Some(old) = previous {
+            assert_eq!(old, id);
+        }
+        previous = Some(id);
+        let tint = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh.vertices[0].color),
+            _ => None,
+        });
+        assert_eq!(
+            tint,
+            (opacity > 0).then(|| Color32::from_white_alpha(spec.alpha()))
+        );
+        out.textures_delta.clear();
+    }
+}
+
+#[test]
 fn gallery_inserts_and_edits_one_undoable_layer() {
     let ctx = Context::default();
     theme(&ctx);
@@ -83,6 +119,15 @@ fn gallery_inserts_and_edits_one_undoable_layer() {
     assert_eq!(expanded.slots[1].sensor, 1);
     assert_eq!(click("Undo").unwrap().slots.len(), 1);
     assert_eq!(click("Undo").unwrap(), style);
+    click("Add layer");
+    click("Widgets");
+    click("Clocks");
+    click("Vertical");
+    let clock = click("Halo").unwrap();
+    assert_eq!((clock.style, clock.layout, clock.slots.len()), (HALO, 1, 1));
+    assert!(click("24 hour").unwrap().clock_24h);
+    assert_eq!(click("Horizontal").unwrap().layout, 0);
+    assert_eq!(click("Crest").unwrap().style, CREST);
 }
 
 #[test]

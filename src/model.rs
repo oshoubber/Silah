@@ -1,4 +1,6 @@
 pub(crate) mod library;
+mod rotation;
+pub use rotation::Rotation;
 mod widgets;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -121,6 +123,7 @@ pub const KINDS: [&str; 10] = [
 pub struct Settings {
     pub profiles: Vec<Profile>,
     pub display_presets: Vec<DisplayPreset>,
+    pub rotation: Rotation,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub widgets: Vec<WidgetTemplate>,
     pub active_profile_id: Option<String>,
@@ -380,14 +383,18 @@ pub fn is_video(path: &Path) -> bool {
         "gif" | "mp4" | "mov" | "webm" | "avi" | "mkv" | "m4v"
     )
 }
-pub fn clock() -> String {
+pub fn local_minute() -> u16 {
     let mut t = Default::default();
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    t.wHour * 60 + t.wMinute
+}
+pub fn clock() -> String {
+    let minute = local_minute();
     format!(
         "{}:{:02} {}",
-        (t.wHour + 11) % 12 + 1,
-        t.wMinute,
-        if t.wHour >= 12 { "PM" } else { "AM" }
+        (minute / 60 + 11) % 12 + 1,
+        minute % 60,
+        if minute >= 720 { "PM" } else { "AM" }
     )
 }
 pub fn degrees(t: Option<f32>) -> String {

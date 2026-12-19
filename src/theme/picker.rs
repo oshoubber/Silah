@@ -155,20 +155,7 @@ pub fn color(ui: &mut Ui, value: &mut String, alpha: bool) {
     let mut opacity = (f32::from(a) * 100. / 255.).round() as u8;
     let before = opacity;
     if alpha {
-        ui.horizontal(|ui| {
-            section(ui, "Opacity");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    DragValue::new(&mut opacity)
-                        .range(0..=100)
-                        .speed(0.1)
-                        .min_size(vec2(68., 30.))
-                        .update_while_editing(false)
-                        .suffix("%"),
-                )
-                .on_hover_text("Drag to adjust or click to type a percentage");
-            });
-        });
+        slider(ui, "Opacity", &mut opacity, 0..=100, 1., "%");
     }
     if chosen != [r, g, b] || opacity != before {
         let [r, g, b] = chosen;
@@ -285,16 +272,45 @@ mod tests {
     }
 
     #[test]
-    fn opacity_drag_moves_one_percent_per_ten_points() {
+    fn layer_opacity_thumb_tracks_pointer_and_preserves_rgb() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut value = "#FF1234CD".to_string();
+        let thumb = frame(&ctx, &mut value, true, vec![])
+            .iter()
+            .find_map(|shape| match shape {
+                Shape::Rect(r) if r.round_to_pixels == Some(false) && r.rect.width() <= 22.1 => {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            })
+            .expect("opacity slider thumb");
+        frame(&ctx, &mut value, true, press(thumb, true));
+        // 230 points wide, with a 20-point inset on each side.
+        for (dx, expected) in [(95., "#801234CD"), (190., "#001234CD"), (0., "#FF1234CD")] {
+            frame(
+                &ctx,
+                &mut value,
+                true,
+                vec![Event::PointerMoved(thumb - vec2(dx, 0.))],
+            );
+            assert_eq!(value, expected);
+        }
+        frame(&ctx, &mut value, true, press(thumb, false));
+    }
+
+    #[test]
+    fn opacity_number_drags_one_percent_per_twenty_points() {
         let ctx = Context::default();
         theme(&ctx);
         let mut value = String::from("#FF1234CD");
         let pos = percent_field(&ctx, &mut value);
         frame(&ctx, &mut value, true, press(pos, true));
         for (distance, expected) in [
-            (10., "#FC1234CD"),
-            (30., "#F71234CD"),
-            (20., "#FA1234CD"),
+            (6., "#FF1234CD"),
+            (20., "#FC1234CD"),
+            (60., "#F71234CD"),
+            (40., "#FA1234CD"),
             (0., "#FF1234CD"),
         ] {
             let moved = pos - vec2(distance, 0.);

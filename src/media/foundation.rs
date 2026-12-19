@@ -1,6 +1,6 @@
 //! Windows video work runs on the existing preview and preparation threads.
 //! No codec is loaded for the shell, live overlays or cached playback.
-use super::{H, W};
+use super::{H, W, timing::Timeline};
 use std::{
     io::{self, Write},
     mem::ManuallyDrop,
@@ -214,6 +214,8 @@ pub(super) struct Reader {
     pub duration: u64,
     pub rotation: u32,
     first: Option<i64>,
+    timing: Option<Timeline>,
+    index: usize,
     coded: (usize, usize),
 }
 
@@ -268,6 +270,8 @@ impl Reader {
                 duration,
                 rotation,
                 first: None,
+                timing: Timeline::read(&path),
+                index: 0,
                 coded: ((coded >> 32) as usize, coded as u32 as usize),
             })
         }
@@ -279,6 +283,7 @@ impl Reader {
                 .SetCurrentPosition(&GUID::zeroed(), &0i64.into())?;
         }
         self.first = None;
+        self.index = 0;
         Ok(())
     }
 
@@ -286,7 +291,8 @@ impl Reader {
     // which is actually needed when downsampling a higher-rate source.
     pub fn next(&mut self) -> io::Result<Option<(u64, IMFSample)>> {
         unsafe {
-            for _ in 0..128 {
+            let mut empty = 0;
+            while empty < 128 {
                 let (mut flags, mut time, mut sample) = (0, 0, None);
                 self.inner.ReadSample(
                     VIDEO,
@@ -316,11 +322,29 @@ impl Reader {
                 }
                 if let Some(sample) = sample {
                     let origin = *self.first.get_or_insert(time);
+                    if let Some(timing) = &self.timing
+                        && timing.matches(origin)
+                    {
+                        let Some(pts) = timing.at(self.index) else {
+                            return Ok(None);
+                        };
+                        self.index += 1;
+                        if pts < 0 {
+                            // Decode keyframe dependencies without presenting them.
+                            empty = 0;
+                            continue;
+                        }
+                        if pts as u64 >= self.duration {
+                            return Ok(None);
+                        }
+                        return Ok(Some((pts as u64, sample)));
+                    }
                     return Ok(Some((time.saturating_sub(origin).max(0) as u64, sample)));
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     return Ok(None);
                 }
+                empty += 1;
             }
         }
         Err(io::Error::other("The video has no readable frames."))

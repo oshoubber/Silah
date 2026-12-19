@@ -18,6 +18,8 @@ pub(super) struct Editor {
     deleting: Option<usize>,
     selected: usize,
     count: u8,
+    category: u8,
+    clock_layout: u8,
     textures: BTreeMap<usize, Cached>,
 }
 
@@ -44,23 +46,28 @@ impl Editor {
         font: &str,
         data: &Snapshot,
     ) {
-        if !p.clip_rect().intersects(bounds) {
+        if spec.widget_opacity == 0 || !p.clip_rect().intersects(bounds) {
             return;
         }
         // Match the displayed zero-decimal text, including exactly half a degree.
         let readings = data
             .temperatures()
             .map(|v| v.map(|t| t.round_ties_even() as i32));
-        // Scaling a texture and moving it are free of raster work. Only Pulse
-        // needs another sample when all displayed values stay the same.
+        let sample = if spec.is_clock() {
+            u64::from(local_minute())
+        } else {
+            data.sample
+        };
+        // Scale and opacity are applied to the cached texture while drawing.
         if let Some(entry) = self.textures.get_mut(&id) {
             entry.spec.scale = spec.scale;
+            entry.spec.widget_opacity = spec.widget_opacity;
         }
         if !self.textures.get(&id).is_some_and(|entry| {
             entry.spec == *spec
                 && entry.family == font
-                && if spec.style == PULSE {
-                    entry.sample == data.sample
+                && if spec.style == PULSE || spec.is_clock() {
+                    entry.sample == sample
                 } else {
                     spec.slots.iter().all(|slot| {
                         let i = slot.sensor as usize;
@@ -68,7 +75,7 @@ impl Editor {
                     })
                 }
         }) {
-            let Ok(img) = media::widget_image(spec, font, data, 2.) else {
+            let Ok(img) = media::widget_texture(spec, font, data, 2.) else {
                 p.text(
                     bounds.center(),
                     Align2::CENTER_CENTER,
@@ -83,7 +90,7 @@ impl Editor {
                 img.as_raw(),
             );
             let texture = p.ctx().load_texture(
-                "Sensor widget",
+                "Widget",
                 image,
                 TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear)),
             );
@@ -92,7 +99,7 @@ impl Editor {
                 Cached {
                     spec: spec.clone(),
                     family: font.into(),
-                    sample: data.sample,
+                    sample,
                     readings,
                     texture,
                 },
@@ -102,7 +109,7 @@ impl Editor {
             self.textures[&id].texture.id(),
             bounds,
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            Color32::WHITE,
+            Color32::from_white_alpha(spec.alpha()),
         );
     }
 
@@ -131,16 +138,38 @@ impl Editor {
                 }
             });
         });
-        segments(ui, &mut self.count, &["Single", "Pair", "Trio"]);
+        let bar = row(ui, 39.);
+        let divide = bar.left() + bar.width() * 0.42;
+        segments(
+            &mut split(ui, bar.with_max_x(divide - 5.), "category"),
+            &mut self.category,
+            &["Sensors", "Clocks"],
+        );
+        let mut options = split(ui, bar.with_min_x(divide + 5.), "options");
+        let clocks = self.category == 1;
+        if clocks {
+            segments(
+                &mut options,
+                &mut self.clock_layout,
+                &["Horizontal", "Vertical"],
+            );
+        } else {
+            segments(&mut options, &mut self.count, &["Single", "Pair", "Trio"]);
+        }
         let height = (ui.ctx().content_rect().height() - 300.).clamp(208., 335.);
-        let specs =
-            std::array::from_fn::<_, 4, _>(|i| Design::new(i as u8, self.count as usize + 1));
-        let fit = ((height - 70.) / specs[0].size().1).min((ui.available_width() / 4. - 28.) / 94.);
-        ui.columns(4, |cols| {
+        let columns = if clocks { 3 } else { 4 };
+        let space = ui.available_width() / columns as f32 - 28.;
+        let fit = ((height - 70.) / Design::new(RELIC, self.count as usize + 1).size().1)
+            .min(space / 94.);
+        ui.columns(columns, |cols| {
             for (i, ui) in cols.iter_mut().enumerate() {
-                let w = &specs[i];
+                let style = if clocks { FLIP as usize + i } else { i };
+                let mut w = Design::new(style as u8, self.count as usize + 1);
+                if clocks {
+                    w.layout = self.clock_layout;
+                }
                 let r = row(ui, height);
-                let resp = hit(ui, r, ("widget", i), STYLES[i], false);
+                let resp = hit(ui, r, ("widget", style), STYLES[style], false);
                 let hot = hover(ui, &resp);
                 ui.painter().rect_filled(
                     r,
@@ -154,6 +183,11 @@ impl Editor {
                     StrokeKind::Inside,
                 );
                 let (width, h) = w.size();
+                let fit = if clocks {
+                    ((height - 70.) / h).min(space / width)
+                } else {
+                    fit
+                };
                 let dst = Rect::from_center_size(
                     r.center() - vec2(0., 23. + hot * 2.),
                     vec2(width, h) * fit,
@@ -162,30 +196,38 @@ impl Editor {
                     ui.painter(),
                     usize::MAX - i,
                     dst,
-                    w,
-                    Design::font(i as u8),
+                    &w,
+                    Design::font(style as u8),
                     data,
                 );
                 let name = r.center_bottom() - vec2(0., 36.);
                 ui.painter().text(
                     name,
                     Align2::CENTER_CENTER,
-                    STYLES[i],
+                    STYLES[style],
                     bold(15.),
                     TEXT.lerp_to_gamma(BLUE, hot),
                 );
                 ui.painter().text(
                     name + vec2(0., 19.),
                     Align2::CENTER_CENTER,
-                    ["Gilded frame", "Minimal rail", "Dials", "30 s trends"][i],
+                    [
+                        "Gilded frame",
+                        "Minimal rail",
+                        "Dials",
+                        "30 s trends",
+                        "Split panels",
+                        "Progress rings",
+                        "Gold filigree",
+                    ][style],
                     FontId::proportional(12.),
                     DIM,
                 );
                 if resp.clicked() {
                     picked = Some(WidgetTemplate {
-                        name: STYLES[i].into(),
+                        name: STYLES[style].into(),
                         scene: Scene {
-                            layers: vec![Layer::new_widget(w.clone())],
+                            layers: vec![Layer::new_widget(w)],
                             ..Default::default()
                         },
                     });
@@ -443,8 +485,19 @@ impl Studio {
         };
         let old = (layer.width, layer.height);
         section(ui, "Style");
-        let mut style = spec.style;
-        segments(ui, &mut style, &STYLES);
+        let clock = spec.is_clock();
+        let base = if clock { FLIP } else { 0 };
+        let mut style = spec.style - base;
+        segments(
+            ui,
+            &mut style,
+            if clock {
+                &STYLES[FLIP as usize..]
+            } else {
+                &STYLES[..FLIP as usize]
+            },
+        );
+        let style = style + base;
         if style != spec.style {
             if layer.font_family == Design::font(spec.style) {
                 layer.font_family = Design::font(style).into();
@@ -454,89 +507,102 @@ impl Studio {
             }
             spec.restyle(style);
         }
-        if spec.slots.len() > 1 {
+        if clock {
             section(ui, "Layout");
-            segments(ui, &mut spec.layout, &["Column", "Row", "Grid"]);
-        }
-        let selected = &mut self.widgets.selected;
-        *selected = (*selected).min(spec.slots.len() - 1);
-        ui.horizontal(|ui| {
-            section(ui, "Readings");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if enabled_button(ui, "+ Add", spec.slots.len() < MAX_SLOTS).clicked() {
-                    *selected = spec.slots.len();
-                    let sensor = (0..3)
-                        .find(|&s| spec.slots.iter().all(|slot| slot.sensor != s))
-                        .unwrap_or((*selected % 3) as u8);
-                    spec.slots.push(Slot::new(sensor, spec.style));
-                }
-            });
-        });
-        for (index, slot) in spec.slots.iter().enumerate() {
-            let rect = row(ui, 29.);
-            let name = SENSORS[slot.sensor as usize];
-            let res = hit(ui, rect, ("slot", index), name, *selected == index);
-            highlight(ui, &res, *selected == index, 7);
-            let [r, g, b, _] = rgba(&slot.accent);
-            icon(
-                ui.painter(),
-                rect.left_center() + vec2(17., 0.),
-                [5, 6, 7][slot.sensor as usize],
-                Color32::from_rgb(r, g, b),
-            );
-            label(ui, rect.left_center() + vec2(36., 0.), name, 13., TEXT);
-            if res.clicked() {
-                *selected = index;
+            segments(ui, &mut spec.layout, &["Horizontal", "Vertical"]);
+            section(ui, "Format");
+            let mut format = u8::from(spec.clock_24h);
+            segments(ui, &mut format, &["12 hour", "24 hour"]);
+            spec.clock_24h = format == 1;
+            color(ui, &mut spec.slots[0].accent, false);
+        } else {
+            if spec.slots.len() > 1 {
+                section(ui, "Layout");
+                segments(ui, &mut spec.layout, &["Column", "Row", "Grid"]);
             }
-        }
-        if spec.slots.len() > 1 {
-            ui.horizontal_wrapped(|ui| {
-                if enabled_button(ui, "Up", *selected > 0).clicked() {
-                    spec.slots.swap(*selected, *selected - 1);
-                    *selected -= 1;
-                }
-                if enabled_button(ui, "Down", *selected + 1 < spec.slots.len()).clicked() {
-                    spec.slots.swap(*selected, *selected + 1);
-                    *selected += 1;
-                }
-                if button(ui, "Remove").clicked() {
-                    spec.slots.remove(*selected);
-                    *selected = (*selected).min(spec.slots.len() - 1);
-                }
+            let selected = &mut self.widgets.selected;
+            *selected = (*selected).min(spec.slots.len() - 1);
+            ui.horizontal(|ui| {
+                section(ui, "Readings");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if enabled_button(ui, "+ Add", spec.slots.len() < MAX_SLOTS).clicked() {
+                        *selected = spec.slots.len();
+                        let sensor = (0..3)
+                            .find(|&s| spec.slots.iter().all(|slot| slot.sensor != s))
+                            .unwrap_or((*selected % 3) as u8);
+                        spec.slots.push(Slot::new(sensor, spec.style));
+                    }
+                });
             });
-        }
-        let slot = &mut spec.slots[*selected];
-        ui.separator();
-        section(ui, "Sensor");
-        let mut sensor = slot.sensor;
-        segments(ui, &mut sensor, &SENSORS);
-        if sensor != slot.sensor {
-            if slot.accent == Slot::new(slot.sensor, spec.style).accent {
-                slot.accent = Slot::new(sensor, spec.style).accent;
+            for (index, slot) in spec.slots.iter().enumerate() {
+                let rect = row(ui, 29.);
+                let name = SENSORS[slot.sensor as usize];
+                let res = hit(ui, rect, ("slot", index), name, *selected == index);
+                highlight(ui, &res, *selected == index, 7);
+                let [r, g, b, _] = rgba(&slot.accent);
+                icon(
+                    ui.painter(),
+                    rect.left_center() + vec2(17., 0.),
+                    [5, 6, 7][slot.sensor as usize],
+                    Color32::from_rgb(r, g, b),
+                );
+                label(ui, rect.left_center() + vec2(36., 0.), name, 13., TEXT);
+                if res.clicked() {
+                    *selected = index;
+                }
             }
-            slot.sensor = sensor;
-        }
-        color(ui, &mut slot.accent, false);
-        if style == ORBIT {
-            slider(ui, "Dial maximum", &mut slot.limit, 30..=125, 1., " °C");
+            if spec.slots.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    if enabled_button(ui, "Up", *selected > 0).clicked() {
+                        spec.slots.swap(*selected, *selected - 1);
+                        *selected -= 1;
+                    }
+                    if enabled_button(ui, "Down", *selected + 1 < spec.slots.len()).clicked() {
+                        spec.slots.swap(*selected, *selected + 1);
+                        *selected += 1;
+                    }
+                    if button(ui, "Remove").clicked() {
+                        spec.slots.remove(*selected);
+                        *selected = (*selected).min(spec.slots.len() - 1);
+                    }
+                });
+            }
+            let slot = &mut spec.slots[*selected];
+            ui.separator();
+            section(ui, "Sensor");
+            let mut sensor = slot.sensor;
+            segments(ui, &mut sensor, &SENSORS);
+            if sensor != slot.sensor {
+                if slot.accent == Slot::new(slot.sensor, spec.style).accent {
+                    slot.accent = Slot::new(sensor, spec.style).accent;
+                }
+                slot.sensor = sensor;
+            }
+            color(ui, &mut slot.accent, false);
+            if style == ORBIT {
+                slider(ui, "Dial maximum", &mut slot.limit, 30..=125, 1., " °C");
+            }
         }
         ui.separator();
         let max = spec.max_scale();
         slider(ui, "Scale", &mut spec.scale, 0.75..=max, 0.01, "×");
+        slider(ui, "Opacity", &mut spec.widget_opacity, 0..=100, 1., "%");
+        slider(ui, "Background", &mut spec.opacity, 0..=100, 1., "%");
         if spec.slots.len() > 1 {
             slider(ui, "Spacing", &mut spec.gap, 0..=48, 1., "");
         }
-        slider(ui, "Background", &mut spec.opacity, 0..=100, 1., "%");
         if style == PULSE {
             slider(ui, "History", &mut spec.seconds, 5..=60, 1., " s");
         }
-        section(ui, "Sensor label");
-        let mut label = u8::from(spec.icons) | (u8::from(spec.labels) << 1);
-        segments(ui, &mut label, &["None", "Icon", "Text", "Both"]);
-        spec.icons = label & 1 != 0;
-        spec.labels = label & 2 != 0;
-        section(ui, "Units");
-        segments(ui, &mut spec.units, &["°", "°C", "None"]);
+        if !clock {
+            section(ui, "Sensor label");
+            let mut label = u8::from(spec.icons) | (u8::from(spec.labels) << 1);
+            segments(ui, &mut label, &["None", "Icon", "Text", "Both"]);
+            spec.icons = label & 1 != 0;
+            spec.labels = label & 2 != 0;
+            section(ui, "Units");
+            segments(ui, &mut spec.units, &["°", "°C", "None"]);
+        }
         section(ui, "Value typeface");
         self.typeface.show(ui, i, &mut layer.font_family);
         let multiple = spec.slots.len() > 1;
@@ -546,19 +612,7 @@ impl Studio {
             layer.y += (old.1 - layer.height) / 2.;
             layer.keep_widget_visible();
         }
-        ui.horizontal_wrapped(|ui| {
-            for (axis, v, range) in [
-                ("X", &mut layer.x, -2288.0..=2288.),
-                ("Y", &mut layer.y, -1080.0..=1080.),
-            ] {
-                ui.add(
-                    DragValue::new(v)
-                        .range(range)
-                        .prefix(format!("{axis}  "))
-                        .max_decimals(0),
-                );
-            }
-        });
+        position_fields(ui, layer);
         ui.separator();
         self.save_widget_button(ui, scene);
         if multiple && button(ui, "Ungroup into layers").clicked() {

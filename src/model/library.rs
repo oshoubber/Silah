@@ -1,11 +1,11 @@
-//! Original media belongs to the profile library, separate from the disposable
+//! Imported media belongs to the profile library, separate from the disposable
 //! playback cache. A published filename always represents one immutable file.
 use super::Settings;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -53,20 +53,36 @@ pub(crate) fn import(dir: &Path, source: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::other("Expected a nonempty media file"));
     }
     let folder = dir.join("Media");
-    staged(&folder, |mut out, temp| {
+    staged(&folder, |out, temp| {
         let mut hash = Sha256::new();
-        let mut buffer = vec![0; 256 * 1024];
+        let mut out = BufWriter::with_capacity(256 * 1024, out);
         let mut copied = 0;
-        loop {
-            let n = input.read(&mut buffer)?;
-            if n == 0 {
-                break;
+        let mut emit = |bytes: &[u8]| -> io::Result<()> {
+            out.write_all(bytes)?;
+            hash.update(bytes);
+            copied += bytes.len() as u64;
+            Ok(())
+        };
+        let mut input = BufReader::with_capacity(256 * 1024, &mut input);
+        if let Some(plan) = crate::media::mp4::VideoCopy::plan(&ext, &mut input, before.len()) {
+            plan.write(&mut input, emit)?;
+        } else {
+            input.rewind()?;
+            loop {
+                let buffer = input.fill_buf()?;
+                let n = buffer.len();
+                if n == 0 {
+                    break;
+                }
+                emit(buffer)?;
+                input.consume(n);
             }
-            hash.update(&buffer[..n]);
-            out.write_all(&buffer[..n])?;
-            copied += n as u64;
+            if copied != before.len() {
+                return Err(io::Error::other("File changed during import. Try again."));
+            }
         }
-        if copied != before.len() || input.metadata()?.modified()? != before.modified()? {
+        let after = input.get_ref().metadata()?;
+        if after.len() != before.len() || after.modified()? != before.modified()? {
             return Err(io::Error::other("File changed during import. Try again."));
         }
         let digest = hash.finalize();
@@ -80,7 +96,8 @@ pub(crate) fn import(dir: &Path, source: &Path) -> io::Result<PathBuf> {
                 return Ok(target);
             }
         }
-        out.sync_all()?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
         drop(out);
         fs::rename(temp, &target)?;
         Ok(target)
@@ -270,6 +287,114 @@ mod tests {
         fs::write(&file, []).unwrap();
         assert!(save(dir, &config(&file)).is_err());
         assert_eq!(load(dir).0, cfg);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned FFmpeg to verify every compressed video packet"]
+    fn video_import_preserves_packets_and_timing() {
+        use std::os::windows::process::CommandExt;
+        let fixture = Fixture::new();
+        let dir = &fixture.0;
+        let encoder = crate::media::encoder().unwrap();
+        let ffmpeg = || {
+            let mut cmd = std::process::Command::new(&encoder);
+            cmd.creation_flags(0x08000000)
+                .args(["-nostdin", "-v", "error", "-xerror"]);
+            cmd
+        };
+        let packets = |path: &Path, ignore_edits: bool| {
+            let mut cmd = ffmpeg();
+            // Otherwise FFmpeg normalizes against the earliest stream (often audio).
+            cmd.arg("-copyts");
+            if ignore_edits {
+                cmd.args(["-ignore_editlist", "1"]);
+            }
+            let output = cmd
+                .arg("-i")
+                .arg(path)
+                .args(["-map", "0:v:0", "-c", "copy", "-f", "framehash", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!output.stdout.is_empty());
+            output.stdout
+        };
+        let verify = |file: &Path| {
+            let source = fs::read(file).unwrap();
+            let saved = import(dir, file).unwrap();
+            let bytes = fs::read(&saved).unwrap();
+            println!("Video import {} -> {} bytes", source.len(), bytes.len());
+            assert!(bytes.len() < source.len());
+            assert_eq!(fs::read(file).unwrap(), source);
+            assert_eq!(saved, import(dir, file).unwrap());
+            assert_eq!(saved, import(dir, &saved).unwrap());
+            assert!(!bytes.windows(4).any(|s| s == b"covr" || s == b"soun"));
+            for ignore in [false, true] {
+                let original = packets(file, ignore);
+                let copied = packets(&saved, ignore);
+                let a = String::from_utf8(original).unwrap();
+                let b = String::from_utf8(copied).unwrap();
+                assert_eq!(a.lines().count(), b.lines().count());
+                for (left, right) in a.lines().zip(b.lines()) {
+                    assert_eq!(
+                        left, right,
+                        "Video data or timestamps changed (ignore edits {ignore})"
+                    );
+                }
+            }
+            let mut frames = 0;
+            crate::media::preview_frames(&saved, |_, _| {
+                frames += 1;
+                frames < 3
+            })
+            .unwrap();
+            assert_eq!(frames, 3);
+        };
+        if let Some(file) = std::env::var_os("SILAH_TEST_VIDEO") {
+            verify(Path::new(&file));
+            return;
+        }
+        for fast_start in [false, true] {
+            let file = dir.join(format!("source-{fast_start}.mp4"));
+            let mut cmd = ffmpeg();
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=24:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=64x64:d=0.04",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:v",
+                "-c:v:0",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-c:v:1",
+                "mjpeg",
+                "-disposition:v:1",
+                "attached_pic",
+            ]);
+            if fast_start {
+                cmd.args(["-movflags", "+faststart"]);
+            }
+            assert!(cmd.arg(&file).status().unwrap().success());
+            verify(&file);
+        }
     }
 
     #[test]

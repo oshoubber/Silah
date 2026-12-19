@@ -3,6 +3,7 @@ mod app;
 mod controller;
 mod glass;
 mod hardware;
+mod history;
 mod ite;
 mod media;
 mod model;

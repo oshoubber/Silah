@@ -437,6 +437,15 @@ pub fn control(ui: &mut Ui, value: &mut bool, name: &str) -> Response {
     })
     .inner
 }
+// Numeric fields are for fine adjustments. Keep arrow keys at a full step
+// even when the mouse needs 20 logical pixels to cover that same step.
+pub fn fine_number<'a, T: emath::Numeric>(ui: &Ui, value: &'a mut T, step: f64) -> DragValue<'a> {
+    let editing = ui.memory(|m| m.has_focus(ui.next_auto_id()));
+    DragValue::new(value)
+        .speed(if editing { step } else { step / 20. })
+        .update_while_editing(false)
+}
+
 pub fn slider<T: emath::Numeric>(
     ui: &mut Ui,
     label: &str,
@@ -464,13 +473,13 @@ pub fn slider_with_action<T: emath::Numeric>(
             action(ui);
             ui.spacing_mut().interact_size.y = 22.;
             ui.add(
-                DragValue::new(value)
-                    .speed(if lo < 0. && step == 1. { 0.1 } else { step })
+                fine_number(ui, value, step)
                     .range(range)
                     .max_decimals(if step >= 1. { 0 } else { 2 })
                     .suffix(unit),
             )
-            .on_hover_text("Click to enter a value");
+            .accessible_name(label)
+            .on_hover_text("Drag for fine adjustments or click to enter a value");
         });
     });
     let (id, r) = ui.allocate_space(vec2(ui.available_width(), 28.));
@@ -520,7 +529,11 @@ pub fn slider_with_action<T: emath::Numeric>(
         && let Some(at) = resp.interact_pointer_pos()
     {
         let t = remap_clamp(at.x - dx, track.x_range(), 0.0..=1.0);
-        v = lo + ((hi - lo) * t as f64 / step).round() * step;
+        v = if t >= 1. {
+            hi
+        } else {
+            lo + ((hi - lo) * f64::from(t) / step).round() * step
+        };
     }
     if resp.has_focus() {
         for (k, x) in [

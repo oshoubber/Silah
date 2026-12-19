@@ -1,16 +1,40 @@
 use super::*;
 
+// The 2288 × 1080 display fits a 572 × 270 design surface at quarter scale.
+// Keep the conversion fixed when the window or monitor DPI changes. Only
+// explicit edits may write through to a profile's native OLED pixel size.
+pub(super) fn size_field(ui: &mut Ui, native: &mut f32) -> Response {
+    const SCALE: f32 = 4.;
+    let mut px = *native / SCALE;
+    let response = ui
+        .add(
+            fine_number(ui, &mut px, 1. / f64::from(SCALE))
+                .range(1.0..=150.)
+                .max_decimals(2)
+                .suffix(" px"),
+        )
+        .accessible_name("Font size")
+        .on_hover_text(format!(
+            "{} OLED px · 1 design pixel = 4 OLED pixels",
+            *native as u32
+        ));
+    if response.changed() {
+        *native = (px * SCALE).round();
+    }
+    response
+}
+
 #[derive(Default)]
 pub(super) struct Picker {
     families: Vec<String>,
     query: String,
     cursor: usize,
     preview: Option<(Id, usize, String)>,
+    original: String,
 }
 
 impl Picker {
-    // Keep browsing outside the document, so dismissing the menu is lossless
-    // and committing with Enter or a click creates one undo step.
+    // Search results preview until picked. Arrow keys select immediately.
     pub(super) fn family<'a>(&'a self, ctx: &Context, index: usize, saved: &'a str) -> &'a str {
         match &self.preview {
             Some((popup, layer, name)) if *layer == index && Popup::is_id_open(ctx, *popup) => name,
@@ -55,6 +79,7 @@ impl Picker {
             // Refresh on each opening, so newly installed fonts appear without
             // restarting. Only names are enumerated, never the font files.
             self.families = platform::font_families();
+            self.original.clone_from(family);
             self.preview = None;
             self.query.clear();
             self.cursor = self
@@ -129,7 +154,11 @@ impl Picker {
                     self.cursor = self.cursor.saturating_sub(1);
                 }
                 self.cursor = self.cursor.min(matches.len() - 1);
-                if down || up || input.changed() {
+                if down || up {
+                    family.clone_from(matches[self.cursor]);
+                    self.preview = None;
+                    ui.ctx().request_repaint();
+                } else if input.changed() {
                     self.preview = Some((id, index, matches[self.cursor].clone()));
                     ui.ctx().request_repaint();
                 }
@@ -180,6 +209,9 @@ impl Picker {
                     }
                 });
             });
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            choice = Some(self.original.clone());
+        }
         if let Some(name) = choice {
             self.preview = None;
             *family = name;
@@ -279,6 +311,75 @@ fn shadow_offset(layer: &Layer) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_field_drag_takes_twenty_points_per_quarter_pixel() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let mut native = 96.;
+        let mut frame =
+            |events| {
+                let mut center = Pos2::ZERO;
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        center = size_field(ui, &mut native).rect.center();
+                    },
+                );
+                assert!(!out.shapes.iter().any(
+                    |s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains("OLED px"))
+                ));
+                out.textures_delta.clear();
+                (native, center)
+            };
+        let pos = frame(vec![]).1;
+        let mut press = click(pos);
+        let release = press.pop().unwrap();
+        frame(press);
+        for (delta, expected) in [(6., 96.), (20., 97.), (40., 98.), (-20., 95.), (0., 96.)] {
+            assert_eq!(
+                frame(vec![Event::PointerMoved(pos + vec2(delta, 0.))]).0,
+                expected
+            );
+        }
+        frame(vec![release]);
+    }
+
+    #[test]
+    fn editing_design_pixels_preserves_existing_sizes_and_matches_native_raster() {
+        let ctx = Context::default();
+        theme(&ctx);
+        let frame = |native: &mut f32, events| {
+            let mut center = Pos2::ZERO;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    center = size_field(ui, native).rect.center();
+                },
+            );
+            out.textures_delta.clear();
+            center
+        };
+        for original in [4., 12., 93.75, 96., 600.] {
+            let mut native = original;
+            frame(&mut native, vec![]);
+            assert_eq!(native, original);
+        }
+        let mut native = 96.;
+        let pos = frame(&mut native, vec![]);
+        frame(&mut native, click(pos));
+        frame(&mut native, vec![]);
+        frame(&mut native, vec![Event::Text("12".into()), key(Key::Enter)]);
+        assert_eq!(native, 48.);
+        let (_, ink) = media::text_mask("Segoe UI", native, "Reading").unwrap();
+        assert!((8..=15).contains(&(ink.height / 4)));
+    }
 
     fn click(pos: Pos2) -> Vec<Event> {
         let mut events = vec![Event::PointerMoved(pos)];
@@ -432,11 +533,12 @@ mod tests {
             assert_eq!(&*preview.borrow(), "Arial");
             render(vec![key(Key::ArrowDown)], &mut family);
             assert_ne!(&*preview.borrow(), "Arial");
-            assert_eq!(family, "Courier New");
+            assert_eq!(family, *preview.borrow());
             render(vec![key(Key::ArrowUp)], &mut family);
             assert_eq!(&*preview.borrow(), "Arial");
-            assert_eq!(family, "Courier New");
-            render(vec![key(Key::Enter)], &mut family);
+            assert_eq!(family, "Arial");
+            render(click(pos2(10., 10.)), &mut family);
+            render(vec![], &mut family);
             assert_eq!(family, "Arial");
             render(vec![], &mut family);
             render(click(anchor), &mut family);

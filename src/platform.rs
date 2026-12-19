@@ -115,7 +115,7 @@ pub enum TrayExit {
     Quit,
 }
 // This hidden HWND has no graphics context. Hardware workers outlive the UI.
-pub fn wait_in_tray(demo: bool) -> TrayExit {
+pub fn wait_in_tray(demo: bool, mut next_wake: impl FnMut() -> Option<u32>) -> TrayExit {
     unsafe {
         let name = if demo {
             w!("Silah tray test")
@@ -147,10 +147,21 @@ pub fn wait_in_tray(demo: bool) -> TrayExit {
                 return TrayExit::Unavailable;
             }
         }
+        // Only arm a Windows timer when the user has enabled rotation.
+        if let Some(ms) = next_wake() {
+            SetTimer(hwnd, 1, ms, None);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.hwnd == hwnd {
                 match msg.message {
+                    WM_TIMER if msg.wParam == 1 => {
+                        KillTimer(hwnd, 1);
+                        if let Some(ms) = next_wake() {
+                            SetTimer(hwnd, 1, ms, None);
+                        }
+                        continue;
+                    }
                     OPEN => {
                         SetForegroundWindow(hwnd);
                         return TrayExit::Open(owner);

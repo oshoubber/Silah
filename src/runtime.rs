@@ -151,13 +151,40 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
     }
     let (updater, actions) = crate::updater::start(wake.clone(), demo, blocked);
     let mut ready = false;
-    let mut draft = None;
+    let mut draft: Option<Draft> = None;
+    let mut rotation = cfg.rotation;
     let mut live = armed.then_some(cfg.state);
     let mut park = minimized && (armed || demo);
     let receiver = Arc::new(Mutex::new(rx));
     loop {
         let owner = if park {
-            match platform::wait_in_tray(demo) {
+            if let Some(d) = &draft {
+                rotation = d.cfg.rotation;
+            }
+            match platform::wait_in_tray(demo, || {
+                if !armed || !rotation.enabled() {
+                    return None;
+                }
+                let screen = screen.as_ref()?;
+                let now = Rotation::now();
+                if now >= rotation.next {
+                    if firmware.lock().unwrap().busy() {
+                        return Some(30_000);
+                    }
+                    match rotate_parked(&home(), now, &mut rotation, draft.as_mut(), live.as_mut())
+                    {
+                        Ok(Some(action)) => screen.tx.send(action).ok()?,
+                        Ok(None) => return None,
+                        Err(err) => {
+                            *display_slot.lock().unwrap() = Some(format!(
+                                "@display-error:Could not save display rotation. {err}"
+                            ));
+                            return Some(60_000);
+                        }
+                    }
+                }
+                Some((rotation.next.saturating_sub(now).clamp(1, 86_400) * 1000) as u32)
+            }) {
                 platform::TrayExit::Quit => break,
                 platform::TrayExit::Open(owner) => Some(owner),
                 platform::TrayExit::Unavailable => None,
@@ -340,6 +367,41 @@ pub fn host(demo: bool, blocked: bool, minimized: bool) -> io::Result<()> {
     drop(controller);
     Ok(())
 }
+// Only the tray owner writes while the editor is closed. Mirror the new
+// layout into the parked draft without activating any of its other edits.
+fn rotate_parked(
+    dir: &std::path::Path,
+    now: u64,
+    rotation: &mut Rotation,
+    draft: Option<&mut Draft>,
+    live: Option<&mut State>,
+) -> io::Result<Option<Action>> {
+    let (mut stored, warning) = load(dir);
+    if !warning.is_empty()
+        || stored.rotation != *rotation
+        || draft
+            .as_ref()
+            .is_some_and(|d| d.cfg.state.display_composition != stored.state.display_composition)
+    {
+        return Ok(None);
+    }
+    let Some(index) = stored.rotation_index(now) else {
+        return Ok(None);
+    };
+    stored.select_preset(index);
+    stored.rotation.restart(now);
+    save(dir, &stored)?;
+    *rotation = stored.rotation;
+    if let Some(d) = draft {
+        d.cfg.rotation = *rotation;
+        d.cfg.state.copy_layout(&stored.state);
+    }
+    if let Some(active) = live {
+        active.copy_layout(&stored.state);
+    }
+    Ok(Some(display_action(&stored.state, true)))
+}
+
 pub fn display_action(s: &State, force: bool) -> Action {
     if !s.display_enabled || s.screen_brightness == 0 {
         Action::Brightness(0)
@@ -347,5 +409,56 @@ pub fn display_action(s: &State, force: bool) -> Action {
         Action::Scene(s.display_composition.clone(), s.screen_brightness)
     } else {
         Action::Brightness(s.screen_brightness)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_rotation_restores_the_right_canvas_without_saving_fan_edits() {
+        let dir = std::env::temp_dir().join(format!("silah-rotation-{}", std::process::id()));
+        let mut cfg = Settings::default();
+        cfg.state
+            .display_composition
+            .layers
+            .push(Layer::new_widget(Widget::new(FLIP, 1)));
+        cfg.create_preset("Clock".into());
+        cfg.state.display_composition.layers[0] = Layer::new_widget(Widget::new(HALO, 1));
+        cfg.create_preset("Rings".into());
+        cfg.profiles.push(Profile {
+            state: cfg.state.clone(),
+            ..Default::default()
+        });
+        cfg.rotation.mode = 1;
+        cfg.rotation.restart(0);
+        save(&dir, &cfg).unwrap();
+        let mut draft = Draft {
+            cfg: cfg.clone(),
+            ..Default::default()
+        };
+        draft.cfg.state.automatic_cooling = !cfg.state.automatic_cooling;
+        let mut live = cfg.state.clone();
+        let mut schedule = cfg.rotation;
+        let action =
+            rotate_parked(&dir, 3600, &mut schedule, Some(&mut draft), Some(&mut live)).unwrap();
+        assert!(matches!(action, Some(Action::Scene(_, 80))));
+        assert_eq!(schedule.next, 7200);
+        assert_eq!(draft.cfg.selected_preset(), Some(0));
+        assert_eq!(draft.cfg.rotation, schedule);
+        let (saved, _) = load(&dir);
+        assert_eq!(saved.state.display_preset_id, live.display_preset_id);
+        assert_eq!(saved.profiles, cfg.profiles);
+        assert_ne!(
+            draft.cfg.state.automatic_cooling,
+            saved.state.automatic_cooling
+        );
+        assert!(
+            rotate_parked(&dir, 3601, &mut schedule, None, None)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

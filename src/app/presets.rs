@@ -9,6 +9,7 @@ pub(super) struct Picker {
     edit: Option<Edit>,
     name: String,
     focus: bool,
+    rotation_check: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -81,6 +82,7 @@ impl App {
     fn switch_display(&mut self, ctx: &Context, index: usize) {
         let mut next = self.cfg.clone();
         next.select_preset(index);
+        next.rotation.restart(Rotation::now());
         if (self.armed || self.demo) && !self.data.blocked {
             if !self.commit(ctx, &next, Commit::Display) {
                 return;
@@ -89,9 +91,107 @@ impl App {
                 self.status.expect_display();
             }
         }
+        if self.tab == 3 && self.presets.open {
+            self.studio.preset_change(&self.cfg, &next);
+        } else {
+            // Dashboard and scheduled rotation do not create editor actions.
+            self.studio.reset();
+        }
         self.cfg = next;
-        self.studio.reset();
         ctx.request_repaint();
+    }
+
+    pub(super) fn rotate_display(&mut self, ctx: &Context) {
+        if !self.cfg.rotation.enabled()
+            || !(self.armed || self.demo)
+            || self.data.blocked
+            || self
+                .presets
+                .rotation_check
+                .is_some_and(|at| Instant::now() < at)
+        {
+            return;
+        }
+        self.presets.rotation_check = Some(Instant::now() + Duration::from_secs(1));
+        let now = Rotation::now();
+        if now < self.cfg.rotation.next
+            || self.firmware.busy()
+            || self.status.sending()
+            || self.confirm
+            || self.firmware_warning
+            || self.updater.open()
+            || self.presets.edit.is_some()
+            || self.studio.widget_modal_open()
+            || self.layout_due.is_some()
+            || ctx.egui_is_using_pointer()
+            || (self.tab == 3 && ctx.egui_wants_keyboard_input())
+            || self.cfg.state.screen_brightness != self.saved.state.screen_brightness
+            || self.cfg.state.display_enabled != self.saved.state.display_enabled
+        {
+            return;
+        }
+        if let Some(index) = self.cfg.rotation_index(now) {
+            self.switch_display(ctx, index);
+        }
+    }
+
+    fn rotation_controls(&mut self, ui: &mut Ui) {
+        ui.separator();
+        let mut rotation = self.cfg.rotation;
+        ui.horizontal(|ui| {
+            if self.data.blocked || !(self.armed || self.demo) {
+                ui.disable();
+            }
+            let width = (ui.available_width() - 158.).clamp(178., 300.);
+            ui.allocate_ui_with_layout(vec2(width, 39.), Layout::top_down(Align::Min), |ui| {
+                segments(ui, &mut rotation.mode, &["Off", "Cycle", "Random"]);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut hours = rotation.hours;
+                let response = ui
+                    .add_sized(
+                        [78., 30.],
+                        fine_number(ui, &mut hours, 0.1)
+                            .range(0.01..=8760.)
+                            .max_decimals(2)
+                            .suffix(" h"),
+                    )
+                    .on_hover_text("Click to enter hours. Use 0.5 for 30 minutes.");
+                if response.changed() {
+                    rotation.hours = hours;
+                }
+                sub(ui, "Every");
+            });
+        });
+        self.cfg.rotation = rotation;
+        if self.cfg.rotation != self.saved.rotation && !ui.input(|i| i.pointer.any_down()) {
+            let mut stored = self.saved.clone();
+            stored.rotation = self.cfg.rotation;
+            stored.rotation.restart(Rotation::now());
+            if !self.demo
+                && let Err(e) = save(&self.dir, &stored)
+            {
+                self.status.error(format!("Could not save rotation. {e}"));
+                self.cfg.rotation = self.saved.rotation;
+            } else {
+                self.cfg.rotation = stored.rotation;
+                self.saved = stored;
+            }
+        }
+        if rotation.enabled() {
+            if self
+                .cfg
+                .display_presets
+                .iter()
+                .filter(|p| !p.scene.layers.is_empty())
+                .count()
+                < 2
+            {
+                sub(ui, "Save two nonempty presets to start rotation.");
+            } else if self.cfg.selected_preset().is_some() && self.cfg.preset_changed() {
+                sub(ui, "Save your preset edits to resume rotation.");
+            }
+        }
     }
 
     pub(super) fn store_widgets(&mut self) {
@@ -111,10 +211,30 @@ impl App {
 
     // Write just the library and current layout. Saving a preset must not
     // enable a device, send an OLED frame, or persist an unrelated profile edit.
-    fn store_presets(&mut self, mut next: Settings, message: String) -> bool {
+    pub(super) fn store_presets(
+        &mut self,
+        mut next: Settings,
+        message: String,
+        restoring: bool,
+    ) -> bool {
         let mut stored = self.saved.clone();
         stored.state.copy_layout(&next.state);
         stored.display_presets.clone_from(&next.display_presets);
+        if restoring {
+            // Reconnect a restored preset without committing any profile drafts.
+            for profile in &mut stored.profiles {
+                if let Some(original) = next.profiles.iter().find(|p| p.id == profile.id) {
+                    profile
+                        .state
+                        .display_preset_id
+                        .clone_from(&original.state.display_preset_id);
+                    profile
+                        .state
+                        .display_preset_history
+                        .clone_from(&original.state.display_preset_history);
+                }
+            }
+        }
         next.normalize_presets();
         stored.normalize_presets();
         if (self.armed || self.demo) && !self.data.blocked {
@@ -132,6 +252,9 @@ impl App {
             self.status
                 .flash("Preset changes will be saved when you take control.");
         }
+        if !restoring {
+            self.studio.preset_change(&self.cfg, &next);
+        }
         self.cfg = next;
         true
     }
@@ -144,7 +267,7 @@ impl App {
         let preset = &mut next.display_presets[i];
         preset.scene.clone_from(&next.state.display_composition);
         let message = format!("Saved preset “{}”", preset.name);
-        self.store_presets(next, message);
+        self.store_presets(next, message, false);
     }
 
     fn finish_preset_edit(&mut self, edit: Edit) -> bool {
@@ -171,13 +294,7 @@ impl App {
                 "Preset deleted".into()
             }
         };
-        if !self.store_presets(next, message) {
-            return false;
-        }
-        if !matches!(edit, Edit::Rename) {
-            self.studio.reset();
-        }
-        true
+        self.store_presets(next, message, false)
     }
 
     fn gallery_button(&mut self, ui: &mut Ui, rect: Rect, name: &str) {
@@ -294,7 +411,9 @@ impl App {
                         &self.data,
                     );
                 }
-                if self.tab == 3 {
+                if self.tab == 0 {
+                    self.rotation_controls(ui);
+                } else if self.tab == 3 {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         if self.status.sending() {
@@ -584,6 +703,57 @@ mod tests {
     }
 
     #[test]
+    fn undo_delete_restores_preset_link_without_saving_speed_or_other_profile_edits() {
+        let mut app = App::new(true, None);
+        let ctx = Context::default();
+        theme(&ctx);
+        app.tab = 3;
+        app.cfg.create_preset("Original".into());
+        app.cfg.create_blank_preset("Second".into());
+        app.cfg.select_preset(0);
+        app.save_changes(&ctx);
+        let original = app.saved.clone();
+        app.cfg.state.radiator.static_duty = 91.;
+        assert!(app.finish_preset_edit(Edit::Delete));
+        assert!(app.saved.profiles[0].state.display_preset_id.is_none());
+        let step = |app: &mut App, redo| {
+            let event = Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    command: true,
+                    ctrl: true,
+                    shift: redo,
+                    ..Default::default()
+                },
+            };
+            let mut out = ctx.run_ui(
+                RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ui| {
+                    app.studio
+                        .ui(ui, &mut app.cfg, &app.data, true, false, &mut String::new());
+                },
+            );
+            out.textures_delta.clear();
+            assert!(app.studio.preset_restored);
+            assert!(app.store_presets(app.cfg.clone(), String::new(), true));
+            assert_eq!(app.cfg.state.radiator.static_duty, 91.);
+            assert_eq!(app.saved.state.radiator, original.state.radiator);
+        };
+        step(&mut app, false);
+        assert_eq!(app.saved, original);
+        step(&mut app, true);
+        assert_eq!(app.saved.display_presets.len(), 1);
+        assert_eq!(app.saved.display_presets[0].name, "Second");
+        step(&mut app, false);
+        assert_eq!(app.saved, original);
+    }
+    #[test]
     fn duplicate_includes_edits_but_has_an_independent_identity_and_history() {
         let mut app = App::new(true, None);
         app.cfg.create_preset("Black Holes".into());
@@ -734,6 +904,40 @@ mod tests {
         app.switch_profile(&ctx, 0);
         assert_eq!(app.cfg.selected_preset(), None);
         assert_eq!(app.cfg.state.display_composition, original);
+    }
+
+    #[test]
+    fn automatic_switch_restarts_deadline_without_changing_fans() {
+        let mut app = App::new(true, None);
+        let ctx = Context::default();
+        app.cfg.create_preset("First".into());
+        app.cfg
+            .state
+            .display_composition
+            .layers
+            .push(Layer::default());
+        app.cfg.create_preset("Second".into());
+        app.cfg.rotation.mode = 1;
+        app.save_changes(&ctx);
+        let before = app.saved.clone();
+        app.cfg.state.automatic_cooling = !before.state.automatic_cooling;
+        app.rotate_display(&ctx);
+        assert_eq!(app.cfg.selected_preset(), Some(0));
+        assert_eq!(
+            app.live.display_composition,
+            before.display_presets[0].scene
+        );
+        assert_eq!(app.saved.profiles, before.profiles);
+        assert_eq!(
+            app.saved.state.automatic_cooling,
+            before.state.automatic_cooling
+        );
+        assert_ne!(
+            app.cfg.state.automatic_cooling,
+            before.state.automatic_cooling
+        );
+        assert!(app.saved.rotation.next > Rotation::now());
+        assert_eq!(app.cfg.rotation, app.saved.rotation);
     }
 
     #[test]
@@ -1015,6 +1219,11 @@ mod tests {
             frame(Some(button.center()));
             frame(None);
             let gallery = frame(None);
+            for control in ["Off", "Cycle", "Random", "Every"] {
+                assert!(gallery.contains_key(control), "Missing {control}");
+            }
+            frame(Some(gallery["Cycle"].center()));
+            frame(None);
             for action in ["+  Create new", "Duplicate", "Rename", "Delete"] {
                 assert!(!gallery.contains_key(action));
             }
@@ -1023,6 +1232,8 @@ mod tests {
             assert!(frame(None).contains_key("Night"));
             frame(Some(pos2(15., 15.)));
             assert!(!app.presets.open);
+            assert_eq!(app.saved.rotation.mode, 1);
+            assert!(app.saved.rotation.next > Rotation::now());
             assert_eq!(app.saved.selected_preset(), Some(0));
             assert_eq!(app.live.display_composition, saved.display_presets[0].scene);
             assert_eq!(app.saved.profiles, saved.profiles);
@@ -1087,6 +1298,7 @@ mod tests {
         let anchor = render(None, "", "Day").unwrap();
         render(Some(anchor), "", "");
         assert!(render(None, "", "Custom").is_none());
+        assert!(render(None, "", "Random").is_none());
         let add = render(None, "", "+  Create new").unwrap();
         render(Some(add), "", "");
         render(None, "", "");

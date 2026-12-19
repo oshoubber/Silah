@@ -1,9 +1,11 @@
+use crate::history::{self, Direction, History};
 use crate::model::Scene;
 use crate::{media, model::*, platform, theme::*};
 use eframe::egui::*;
 mod manipulation;
 mod picture;
 mod playback;
+mod preset_history;
 use manipulation::Resize;
 mod stack;
 mod typeface;
@@ -33,20 +35,126 @@ fn move_layers(
 
 type Preview = Receiver<(Layer, Result<ColorImage, String>)>;
 type Import = Receiver<Result<(PathBuf, PathBuf), String>>;
+
+// Position and dimensions share one compact two-cell control across layer types.
+fn position_fields(ui: &mut Ui, layer: &mut Layer) {
+    let sized = !layer.uses_font() && layer.kind != WIDGET;
+    section(
+        ui,
+        if sized {
+            "Position and size"
+        } else {
+            "Position"
+        },
+    );
+    number_pair(
+        ui,
+        [
+            ("X", &mut layer.x, -4576.0..=2288.),
+            ("Y", &mut layer.y, -2160.0..=1080.),
+        ],
+    );
+    if sized {
+        number_pair(
+            ui,
+            [
+                ("W", &mut layer.width, 1.0..=4576.),
+                ("H", &mut layer.height, 1.0..=2160.),
+            ],
+        );
+    }
+}
+
+fn number_pair(ui: &mut Ui, fields: [(&str, &mut f32, std::ops::RangeInclusive<f32>); 2]) {
+    let group = row(ui, 34.);
+    let p = ui.painter().clone();
+    p.rect(group, 8, FIELD, (1., LINE), StrokeKind::Inside);
+    p.vline(group.center().x, group.shrink(7.).y_range(), (1., LINE));
+    for (i, (name, value, range)) in fields.into_iter().enumerate() {
+        let half = if i == 0 {
+            group.with_max_x(group.center().x)
+        } else {
+            group.with_min_x(group.center().x)
+        }
+        .shrink(2.);
+        let mut cell = split(ui, half, ("axis", name));
+        cell.spacing_mut().button_padding = vec2(4., 3.);
+        let visuals = &mut cell.visuals_mut().widgets;
+        for style in [
+            &mut visuals.inactive,
+            &mut visuals.hovered,
+            &mut visuals.active,
+        ] {
+            style.weak_bg_fill = Color32::TRANSPARENT;
+            style.bg_stroke = Stroke::NONE;
+        }
+        let backing = p.add(Shape::Noop);
+        let response = cell.add(
+            fine_number(&cell, value, 1.)
+                .range(range)
+                .clamp_existing_to_range(false)
+                .prefix(
+                    RichText::new(format!("{name}  "))
+                        .font(bold(13.))
+                        .color(DIM),
+                )
+                .max_decimals(0)
+                .min_size(half.size()),
+        );
+        let hot = hover(&cell, &response);
+        let down = motion(
+            &cell,
+            response.id.with("down"),
+            response.is_pointer_button_down_on(),
+        );
+        p.set(
+            backing,
+            epaint::RectShape::new(
+                half,
+                6,
+                SELECT.gamma_multiply(hot.max(down)),
+                (1., BLUE.gamma_multiply(0.55 * hot + 0.45 * down)),
+                StrokeKind::Inside,
+            ),
+        );
+        let description = match name {
+            "X" => "X position",
+            "Y" => "Y position",
+            "W" => "Width",
+            _ => "Height",
+        };
+        response
+            .accessible_name(description)
+            .on_hover_text(format!("{description} · Drag to adjust or click to type"));
+    }
+}
+
+struct CanvasState {
+    scene: Scene,
+    brightness: u8,
+    enabled: bool,
+}
+
+enum DisplayEdit {
+    Canvas(CanvasState),
+    Widgets(Vec<WidgetTemplate>),
+    Preset(Box<preset_history::Change>),
+}
+
 #[derive(Default)]
 pub struct Studio {
     pub jog: (u8, u8),
     pub layout_edited: bool,
+    pub preset_restored: bool,
     selection: BTreeSet<usize>,
     stack_focus: bool,
     resize: Option<Resize>,
     drag_center: Option<Pos2>,
     collapsed: BTreeSet<String>,
     group_edit: Option<(String, String)>,
-    undo: VecDeque<Scene>,
-    redo: Vec<Scene>,
+    edits: History<DisplayEdit>,
     baseline: Option<Scene>,
-    last_drag: bool,
+    library_baseline: Option<Vec<WidgetTemplate>>,
     last_zoom: Option<(usize, f64)>,
     textures: BTreeMap<String, Option<TextureHandle>>,
     players: BTreeMap<String, playback::Player>,
@@ -921,45 +1029,13 @@ impl Studio {
                     sub(ui, "Typeface");
                     self.typeface.show(ui, i, &mut l.font_family);
                     ui.horizontal(|ui| {
-                        ui.add(
-                            DragValue::new(&mut l.font_size)
-                                .range(4.0..=600.)
-                                .suffix(" px"),
-                        );
+                        typeface::size_field(ui, &mut l.font_size);
                         control(ui, &mut l.text_shadow, "Shadow");
                     });
                 }
                 color(ui, &mut l.color, true);
                 ui.separator();
-                let auto_size = l.uses_font();
-                section(
-                    ui,
-                    if auto_size {
-                        "Position"
-                    } else {
-                        "Position and size"
-                    },
-                );
-                ui.columns(2, |cols| {
-                    for (i, (name, v, lo, hi)) in [
-                        ("X", &mut l.x, -4576., 2288.),
-                        ("Y", &mut l.y, -2160., 1080.),
-                        ("Width", &mut l.width, 1., 4576.),
-                        ("Height", &mut l.height, 1., 2160.),
-                    ]
-                    .into_iter()
-                    .take(if auto_size { 2 } else { 4 })
-                    .enumerate()
-                    {
-                        let ui = &mut cols[i % 2];
-                        ui.spacing_mut().item_spacing.y = 4.;
-                        sub(ui, name);
-                        ui.add_sized(
-                            [ui.available_width(), 27.],
-                            DragValue::new(v).range(lo..=hi).max_decimals(0),
-                        );
-                    }
-                });
+                position_fields(ui, l);
             }
         }
     }
@@ -974,6 +1050,8 @@ impl Studio {
         status: &mut String,
     ) -> (bool, (u8, u8), Rect) {
         let state = &mut cfg.state;
+        let mut brightness = state.screen_brightness;
+        let mut enabled = state.display_enabled;
         let mut send = false;
         let mut jog = (0, 0);
         let r = row(ui, ui.available_height().max(460.));
@@ -1040,8 +1118,8 @@ impl Studio {
                 sub(ui, "Take control to move the screen.");
             }
         });
-        let scene = &mut state.display_composition;
-        self.selection.retain(|i| *i < scene.layers.len());
+        self.selection
+            .retain(|i| *i < state.display_composition.layers.len());
         let area = r.with_min_y(top.bottom() + 16.);
         let left = (area.width() * 0.213).clamp(212., 310.);
         let right = (area.width() * 0.242).clamp(239., 340.);
@@ -1054,38 +1132,86 @@ impl Studio {
         let mut canvas = panel(ui, mid, 17., "oled");
         let inspector_panel = area.with_min_x(area.right() - right);
         let mut inspector = panel(ui, inspector_panel, 16., "inspector");
-        let mut undo = false;
-        let mut redo = false;
+        let mut direction = history::shortcut(ui);
         canvas.horizontal(|ui| {
             ui.heading("OLED canvas");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                redo = enabled_button(ui, "Redo", !self.redo.is_empty())
-                    .on_hover_text("Ctrl+Y")
-                    .clicked();
-                undo = enabled_button(
+                if enabled_button(ui, "Redo", self.edits.can_redo())
+                    .on_hover_text("Ctrl+Shift+Z")
+                    .clicked()
+                {
+                    direction = Some(Direction::Redo);
+                }
+                if enabled_button(
                     ui,
                     "Undo",
-                    !self.undo.is_empty() || state.custom_display.is_some(),
+                    self.edits.len() > 0 || state.custom_display.is_some(),
                 )
                 .on_hover_text("Ctrl+Z")
-                .clicked();
+                .clicked()
+                {
+                    direction = Some(Direction::Undo);
+                }
             });
         });
         let shortcuts = ui.memory(|m| m.focused().is_none() && m.allows_interaction(ui.layer_id()));
-        if shortcuts {
-            undo |= ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
-            redo |= ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Y));
+        if direction == Some(Direction::Undo)
+            && self.edits.len() == 0
+            && let Some(previous) = state.custom_display.take()
+        {
+            self.edits.record(
+                ui,
+                Some(DisplayEdit::Canvas(CanvasState {
+                    scene: previous,
+                    brightness,
+                    enabled,
+                })),
+                false,
+            );
         }
-        if undo && let Some(prev) = self.undo.pop_back().or_else(|| state.custom_display.take()) {
+        self.preset_restored = false;
+        let mut clear_selection = false;
+        let restored = direction.is_some_and(|d| {
+            self.edits.step(d, |edit| {
+                match edit {
+                    DisplayEdit::Canvas(snapshot) => {
+                        let layers = &state.display_composition.layers;
+                        clear_selection = layers.len() != snapshot.scene.layers.len()
+                            || layers
+                                .iter()
+                                .zip(&snapshot.scene.layers)
+                                .any(|(a, b)| a.name != b.name || a.kind != b.kind);
+                        std::mem::swap(&mut state.display_composition, &mut snapshot.scene);
+                        std::mem::swap(&mut state.screen_brightness, &mut snapshot.brightness);
+                        std::mem::swap(&mut state.display_enabled, &mut snapshot.enabled);
+                    }
+                    DisplayEdit::Widgets(library) => std::mem::swap(&mut cfg.widgets, library),
+                    DisplayEdit::Preset(change) => {
+                        change.exchange(state, &mut cfg.display_presets, &mut cfg.profiles);
+                        self.preset_restored = true;
+                        clear_selection = true;
+                    }
+                }
+                true
+            })
+        });
+        if restored {
+            brightness = state.screen_brightness;
+            enabled = state.display_enabled;
             self.last_zoom = None;
-            self.redo.push(std::mem::replace(scene, prev));
-            self.selection.clear();
+            if clear_selection {
+                self.selection.clear();
+            }
+            if self.preset_restored {
+                self.imports.clear();
+                self.importing = None;
+                self.collapsed.clear();
+                self.clear_textures();
+            }
+            Popup::close_all(ui.ctx());
+            ui.ctx().request_repaint();
         }
-        if redo && let Some(next) = self.redo.pop() {
-            self.last_zoom = None;
-            self.undo.push_back(std::mem::replace(scene, next));
-            self.selection.clear();
-        }
+        let scene = &mut state.display_composition;
         // Reuse the undo snapshot across unchanged frames. Profiles, Undo and
         // Revert can replace the scene between calls.
         let before = self
@@ -1241,31 +1367,43 @@ impl Studio {
                 self.inspector(ui, scene);
             });
         crate::glass::scroll_edges(&inspector, inspector_panel, &props);
+        let library = self.widget_modal_open().then(|| {
+            self.library_baseline
+                .take()
+                .filter(|old| *old == cfg.widgets)
+                .unwrap_or_else(|| cfg.widgets.clone())
+        });
         self.widget_dialog(ui.ctx(), scene, &mut cfg.widgets, s);
-        let dragging = ui.input(|i| i.pointer.any_down());
         let edited = before != *scene;
-        self.layout_edited = edited || undo || redo;
-        if edited {
+        self.layout_edited = edited || restored;
+        let mut continuing = false;
+        let previous = if edited
+            || brightness != state.screen_brightness
+            || enabled != state.display_enabled
+        {
             // One continuous turn of the wheel should take one Undo.
             let now = ui.input(|i| i.time);
-            let continuing = self
+            continuing = self
                 .last_zoom
                 .is_some_and(|(i, t)| zoomed == Some(i) && now - t < 0.35);
             self.last_zoom = zoomed.map(|i| (i, now));
-            if !self.last_drag && !continuing {
-                self.undo.push_back(before);
-                if self.undo.len() > 50 {
-                    self.undo.pop_front();
-                }
-            }
-            self.redo.clear();
-            self.last_drag = dragging;
+            Some(DisplayEdit::Canvas(CanvasState {
+                scene: before,
+                brightness,
+                enabled,
+            }))
         } else {
             self.baseline = Some(before);
-        }
-        if !dragging {
-            self.last_drag = false;
-        }
+            library.and_then(|old| {
+                if old == cfg.widgets {
+                    self.library_baseline = Some(old);
+                    None
+                } else {
+                    Some(DisplayEdit::Widgets(old))
+                }
+            })
+        };
+        self.edits.record(ui, previous, continuing);
         (send, jog, preset_rect)
     }
 }
@@ -1488,7 +1626,7 @@ mod tests {
         let has = |name: &str| {
             out.shapes
                 .iter()
-                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == name))
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().trim() == name))
         };
         assert!(has("Position") && has("X") && has("Y"));
         assert!(!has("Width") && !has("Height"));
@@ -1545,10 +1683,97 @@ mod tests {
         assert_eq!(scene.layers[0].group_name, scene.layers[1].group_name);
     }
     #[test]
+    fn grouped_coordinates_fit_and_adjust_each_axis_independently() {
+        for scale in [1., 1.25, 2.] {
+            let ctx = Context::default();
+            theme(&ctx);
+            let mut layer = Layer {
+                kind: 4,
+                x: -4576.,
+                y: -2160.,
+                width: 4576.,
+                height: 2160.,
+                ..Default::default()
+            };
+            let render = |layer: &mut Layer, events| {
+                let mut raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(184., 180.))),
+                    events,
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    CentralPanel::no_frame().show(ui, |ui| position_fields(ui, layer));
+                });
+                out.textures_delta.clear();
+                let mut groups = vec![];
+                let mut labels = vec![];
+                for shape in out.shapes {
+                    match shape.shape {
+                        Shape::Rect(r) if r.fill == FIELD && r.rect.width() > 160. => {
+                            groups.push(r.rect)
+                        }
+                        Shape::Text(t) if !t.galley.text().is_empty() => {
+                            let rect = Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(
+                                shape.clip_rect.expand(1.).contains_rect(rect),
+                                "{:?} {:?} {}",
+                                rect,
+                                shape.clip_rect,
+                                t.galley.text()
+                            );
+                            assert!(
+                                labels
+                                    .iter()
+                                    .all(|other| !rect.shrink(0.8).intersects(*other)),
+                                "overlap at {scale}x on {}",
+                                t.galley.text()
+                            );
+                            labels.push(rect);
+                        }
+                        _ => {}
+                    }
+                }
+                groups
+            };
+            let groups = render(&mut layer, vec![]);
+            assert_eq!(groups.len(), 2);
+            for kind in [0, 1, 2, 3, 8, WIDGET] {
+                layer.kind = kind;
+                assert_eq!(render(&mut layer, vec![]), groups[..1]);
+            }
+            layer.x = 50.;
+            layer.y = 100.;
+            render(&mut layer, vec![]);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            for x in [0.25, 0.75] {
+                let pos = groups[0].lerp_inside(vec2(x, 0.5));
+                render(
+                    &mut layer,
+                    vec![Event::PointerMoved(pos), button(pos, true)],
+                );
+                let end = pos + vec2(20., 0.);
+                render(&mut layer, vec![Event::PointerMoved(end)]);
+                render(&mut layer, vec![button(end, false)]);
+                assert_eq!(layer.x, 51.);
+                assert_eq!(layer.y, if x < 0.5 { 100. } else { 101. });
+            }
+        }
+    }
+
+    #[test]
     fn inspector_fits_default_window_and_scrolls_at_minimum_height() {
         for kind in [0, 1, 4, 7] {
             for scale in [1., 1.25, 1.5, 2.] {
-                // The compact shape inspector fits without a separate opacity track.
+                // The compact shape inspector fits with grouped coordinates.
                 for (window, fits) in [(vec2(1240., 810.), true), (vec2(980., 650.), kind == 4)] {
                     let ctx = Context::default();
                     theme(&ctx);
@@ -1867,7 +2092,7 @@ mod tests {
             (
                 layers[0].media_zoom,
                 layers[1].media_zoom,
-                studio.undo.len(),
+                studio.edits.len(),
             )
         };
         render(400., 0.);

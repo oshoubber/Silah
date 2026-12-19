@@ -22,11 +22,14 @@ mod cache;
 mod foundation;
 mod legacy;
 mod movie;
+pub(crate) mod mp4;
 mod picture;
+mod timing;
 mod widgets;
 pub(crate) use movie::preview_frames;
 pub(crate) use picture::FEATHER;
-pub(crate) use widgets::widget_image;
+use widgets::widget_image;
+pub(crate) use widgets::widget_texture;
 mod pixels;
 struct Temporary(PathBuf);
 impl Drop for Temporary {
@@ -133,7 +136,12 @@ pub fn prepare_stream(
         blend: scene.blending(),
         ..scene.picture
     };
-    if !bake
+    let edited_timing = layers
+        .iter()
+        .filter_map(|l| l.path())
+        .any(|p| timing::Timeline::read(Path::new(p)).is_some());
+    if !edited_timing
+        && !bake
         && picture == Picture::default()
         && !layers.iter().any(|l| l.media_free_pan)
         && let Some(path) = legacy::lookup(&layers)
@@ -142,6 +150,9 @@ pub fn prepare_stream(
     }
     let mut key = Sha256::new();
     key.update(b"Silah-60-rust-2");
+    if edited_timing {
+        key.update(b"mp4-edit-timing-v1");
+    }
     if picture != Picture::default() {
         key.update(b"picture-v1");
         key.update(serde_json::to_vec(&picture)?);
@@ -457,7 +468,9 @@ fn render_layers(
         let color = rgba(&l.color);
         match l.kind {
             WIDGET => {
-                if let Some(w) = &l.widget {
+                if let Some(w) = &l.widget
+                    && w.widget_opacity != 0
+                {
                     blend(
                         &mut img,
                         &widget_image(w, &l.font_family, s, w.scale)?,
