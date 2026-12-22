@@ -20,7 +20,6 @@ use std::{
 };
 mod cache;
 mod foundation;
-mod legacy;
 mod movie;
 pub(crate) mod mp4;
 mod picture;
@@ -140,16 +139,10 @@ pub fn prepare_stream(
         .iter()
         .filter_map(|l| l.path())
         .any(|p| timing::Timeline::read(Path::new(p)).is_some());
-    if !edited_timing
-        && !bake
-        && picture == Picture::default()
-        && !layers.iter().any(|l| l.media_free_pan)
-        && let Some(path) = legacy::lookup(&layers)
-    {
-        return Ok(Some(path));
-    }
+    // Only reuse encodes prepared with the new frame-parallel layout.
+    // Neither the old Rust cache nor the WPF cache guarantees one slice.
     let mut key = Sha256::new();
-    key.update(b"Silah-60-rust-2");
+    key.update(b"Silah-60-rust-3-frame-parallel");
     if edited_timing {
         key.update(b"mp4-edit-timing-v1");
     }

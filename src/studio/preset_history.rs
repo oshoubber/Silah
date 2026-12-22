@@ -50,7 +50,11 @@ impl Change {
                 .iter()
                 .position(|p| p.id == entry.id)
                 .map(|i| presets.remove(i));
-            if let Some(previous) = entry.previous.take() {
+            if let Some(mut previous) = entry.previous.take() {
+                // Display undo must not undo later Dashboard rotation choices.
+                if let Some(preset) = &current {
+                    previous.skip_rotation = preset.skip_rotation;
+                }
                 presets.insert(entry.index.min(presets.len()), previous);
             } else {
                 // The profile may have been saved after creating this preset.

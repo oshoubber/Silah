@@ -3,6 +3,72 @@ use crate::model::Scene;
 
 type Thumbnail = (String, Scene, Option<TextureHandle>);
 
+pub(super) enum Choice {
+    Display(usize),
+    Toggle(usize),
+}
+
+fn rotation_check(ui: &Ui, card: Rect, preset: &DisplayPreset, editable: bool) -> bool {
+    let empty = preset.scene.layers.is_empty();
+    let enabled = editable && !empty;
+    let checked = !empty && !preset.skip_rotation;
+    let center = card.right_bottom() - vec2(21., 18.5);
+    let target = Rect::from_center_size(center, vec2(42., 37.));
+    let id = ui.scope_id().with(("rotation", &preset.id));
+    let mut response = ui.interact(target, id, Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            Role::CheckBox,
+            enabled,
+            checked,
+            format!("Include {} in rotation", preset.name),
+        )
+    });
+    let hot = hover(ui, &response);
+    let pressed = motion(ui, id.with("press"), response.is_pointer_button_down_on());
+    let on = motion(ui, id.with("checked"), checked);
+    let painter = ui.painter();
+    let rect = Rect::from_center_size(center, Vec2::splat(19. + hot - pressed));
+    let fill = FIELD
+        .lerp_to_gamma(BLUE, on)
+        .lerp_to_gamma(TEXT, hot * 0.14);
+    let edge = DIM.lerp_to_gamma(BLUE, hot.max(on));
+    let alpha = if enabled { 1. } else { 0.42 };
+    painter.rect(
+        rect,
+        5,
+        fill.gamma_multiply(alpha),
+        (1.4, edge.gamma_multiply(alpha)),
+        StrokeKind::Inside,
+    );
+    if on > 0. {
+        let v = |x, y| center + vec2(x, y) * (0.65 + 0.35 * on);
+        painter.add(Shape::line(
+            vec![v(-5., 0.), v(-1.5, 3.5), v(5., -3.5)],
+            Stroke::new(2., SIDE.gamma_multiply(on * alpha)),
+        ));
+    }
+    if hot > 0. && enabled {
+        painter.rect_stroke(
+            rect.expand(3.),
+            8,
+            (1., BLUE.gamma_multiply(hot * 0.75)),
+            StrokeKind::Inside,
+        );
+    }
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    let hint = if empty {
+        "Add a layer and save this preset to include it in rotation."
+    } else if checked {
+        "Remove from rotation"
+    } else {
+        "Include in rotation"
+    };
+    response.on_hover_text(hint).clicked() && enabled
+}
+
 #[derive(Default)]
 pub(super) struct Gallery {
     cache: BTreeMap<String, (Scene, Option<TextureHandle>)>,
@@ -60,11 +126,18 @@ impl Gallery {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        presets: &[DisplayPreset],
-        selected: Option<usize>,
+        cfg: &Settings,
+        dashboard: Option<&State>,
         sending: bool,
         data: &Snapshot,
-    ) -> Option<usize> {
+        armed: bool,
+    ) -> Option<Choice> {
+        let presets = &cfg.display_presets;
+        let selected = cfg.selected_preset();
+        let checks = dashboard.is_some() && cfg.rotation.enabled();
+        let playing = dashboard
+            .filter(|s| armed && !data.blocked && s.display_enabled && s.screen_brightness > 0)
+            .and_then(|s| s.display_preset_id.as_deref());
         self.load(ui.ctx(), presets, data);
         let mut picked = None;
         let columns = presets
@@ -122,7 +195,7 @@ impl Gallery {
                         let color = if active { BLUE } else { TEXT };
                         let caption = Rect::from_min_max(
                             pos2(r.left() + 10., image.bottom()),
-                            r.max - vec2(10., 0.),
+                            r.max - vec2(if checks { 42. } else { 10. }, 0.),
                         );
                         text(
                             &p.with_clip_rect(caption.intersect(ui.clip_rect())),
@@ -131,14 +204,36 @@ impl Gallery {
                             14.,
                             color,
                         );
+                        if checks
+                            && rotation_check(ui, r, preset, armed && !data.blocked && !sending)
+                        {
+                            picked = Some(Choice::Toggle(index));
+                        }
                         if active && sending {
                             card.widget_info(|| {
                                 WidgetInfo::labeled(Role::ProgressIndicator, false, "Loading")
                             });
                             p.rect_filled(r.shrink(1.), 9, Color32::from_black_alpha(165));
                             progress_label(ui, r.center(), "Loading", TEXT);
-                        } else if !sending && card.on_hover_text(&preset.name).clicked() {
-                            picked = Some(index);
+                        } else {
+                            if playing == Some(preset.id.as_str()) {
+                                let badge =
+                                    Rect::from_min_size(image.min + vec2(5., 5.), vec2(58., 21.));
+                                p.rect_filled(badge, 6, BG.gamma_multiply(0.88));
+                                p.text(
+                                    badge.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Playing",
+                                    bold(12.),
+                                    TEXT,
+                                );
+                            }
+                            if !sending
+                                && card.on_hover_text(&preset.name).clicked()
+                                && picked.is_none()
+                            {
+                                picked = Some(Choice::Display(index));
+                            }
                         }
                     }
                 });

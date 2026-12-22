@@ -94,7 +94,11 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 
 ### Rotating presets
 
-Open **Dashboard → Display presets**. Choose **Cycle** for gallery order or **Random** for a different preset each time. Enter the interval in hours, such as `0.5` for 30 minutes. Choosing a preset manually restarts the interval. Rotation runs in the tray and skips empty presets. It pauses while the display is off or the selected preset has unsaved edits. Choose **Off** to stop it.
+Open **Dashboard → Display presets**. Choose **Cycle** for gallery order or **Random** to shuffle without repeating the current preset. Check the presets you want in rotation. All nonempty presets start checked. Click any thumbnail to play it immediately, even if it's unchecked. Unchecking the playing preset leaves it on screen until the next switch.
+
+Set **Hours** (0–24) and **Minutes** (0–60). For half an hour, enter 0 hours and 30 minutes. A zero interval keeps the previous setting. Playing a preset manually or changing the selection restarts the timer.
+
+Rotation continues in the tray. It pauses when fewer than two nonempty presets are checked, the display is off, or the selected preset has unsaved edits. **Off** hides the checkboxes and remembers your choices.
 
 ### Clock and temperature widgets
 

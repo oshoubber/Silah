@@ -446,6 +446,80 @@ pub fn fine_number<'a, T: emath::Numeric>(ui: &Ui, value: &'a mut T, step: f64) 
         .update_while_editing(false)
 }
 
+pub fn number_pair<T: emath::Numeric>(
+    ui: &mut Ui,
+    fields: [(&str, &mut T, std::ops::RangeInclusive<T>); 2],
+) {
+    let group = row(ui, 34.);
+    let p = ui.painter().clone();
+    p.rect(group, 8, FIELD, (1., LINE), StrokeKind::Inside);
+    p.vline(group.center().x, group.shrink(7.).y_range(), (1., LINE));
+    for (i, (name, value, range)) in fields.into_iter().enumerate() {
+        let half = if i == 0 {
+            group.with_max_x(group.center().x)
+        } else {
+            group.with_min_x(group.center().x)
+        }
+        .shrink(2.);
+        let mut cell = split(ui, half, ("axis", name));
+        cell.spacing_mut().button_padding = vec2(4., 3.);
+        let visuals = &mut cell.visuals_mut().widgets;
+        for style in [
+            &mut visuals.inactive,
+            &mut visuals.hovered,
+            &mut visuals.active,
+        ] {
+            style.weak_bg_fill = Color32::TRANSPARENT;
+            style.bg_stroke = Stroke::NONE;
+        }
+        let backing = p.add(Shape::Noop);
+        let mut input = fine_number(&cell, value, 1.);
+        if T::INTEGRAL {
+            input = input.custom_parser(|s| s.trim().parse::<u32>().ok().map(f64::from));
+        }
+        let response = cell.add(
+            input
+                .range(range)
+                .clamp_existing_to_range(false)
+                .prefix(
+                    RichText::new(format!("{name}  "))
+                        .font(bold(13.))
+                        .color(DIM),
+                )
+                .max_decimals(0)
+                .min_size(half.size()),
+        );
+        let hot = hover(&cell, &response);
+        let down = motion(
+            &cell,
+            response.id.with("down"),
+            response.is_pointer_button_down_on(),
+        );
+        p.set(
+            backing,
+            epaint::RectShape::new(
+                half,
+                6,
+                SELECT.gamma_multiply(hot.max(down)),
+                (1., BLUE.gamma_multiply(0.55 * hot + 0.45 * down)),
+                StrokeKind::Inside,
+            ),
+        );
+        let description = match name {
+            "X" => "X position",
+            "Y" => "Y position",
+            "W" => "Width",
+            "H" => "Height",
+            "hr" | "Hours" => "Hours (0–24)",
+            "min" | "Minutes" => "Minutes (0–60)",
+            _ => name,
+        };
+        response
+            .accessible_name(description)
+            .on_hover_text(format!("{description} · Drag to adjust or click to type"));
+    }
+}
+
 pub fn slider<T: emath::Numeric>(
     ui: &mut Ui,
     label: &str,

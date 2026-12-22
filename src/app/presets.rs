@@ -10,6 +10,7 @@ pub(super) struct Picker {
     name: String,
     focus: bool,
     rotation_check: Option<Instant>,
+    interval: Option<[u16; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -135,37 +136,82 @@ impl App {
         }
     }
 
-    fn rotation_controls(&mut self, ui: &mut Ui) {
+    fn rotation_controls(&mut self, ui: &mut Ui, toggle: Option<usize>) {
         ui.separator();
         let mut rotation = self.cfg.rotation;
+        let mut fields = self
+            .presets
+            .interval
+            .unwrap_or_else(|| rotation.interval_parts());
+        let before = fields;
         ui.horizontal(|ui| {
             if self.data.blocked || !(self.armed || self.demo) {
                 ui.disable();
             }
-            let width = (ui.available_width() - 158.).clamp(178., 300.);
+            let compact = ui.available_width() < 420.;
+            let (pair_width, hours, minutes) = if compact {
+                (126., "hr", "min")
+            } else {
+                (184., "Hours", "Minutes")
+            };
+            let width = (ui.available_width() - pair_width - 56.).clamp(178., 300.);
             ui.allocate_ui_with_layout(vec2(width, 39.), Layout::top_down(Align::Min), |ui| {
                 segments(ui, &mut rotation.mode, &["Off", "Cycle", "Random"]);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut hours = rotation.hours;
-                let response = ui
-                    .add_sized(
-                        [78., 30.],
-                        fine_number(ui, &mut hours, 0.1)
-                            .range(0.01..=8760.)
-                            .max_decimals(2)
-                            .suffix(" h"),
-                    )
-                    .on_hover_text("Click to enter hours. Use 0.5 for 30 minutes.");
-                if response.changed() {
-                    rotation.hours = hours;
-                }
+                ui.allocate_ui_with_layout(
+                    vec2(pair_width, 34.),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        let [h, m] = &mut fields;
+                        number_pair(
+                            ui,
+                            [
+                                (hours, h, 0..=Rotation::MAX_HOURS),
+                                (minutes, m, 0..=Rotation::MAX_MINUTES),
+                            ],
+                        );
+                    },
+                );
                 sub(ui, "Every");
             });
         });
+        if fields != before {
+            self.presets.interval = Some(rotation.set_interval(fields));
+        }
+        if fields == [0, 0] {
+            ui.colored_label(
+                GOLD,
+                "Enter at least one minute. The previous interval is still in use.",
+            );
+        } else if rotation.hours * 60. > f32::from(Rotation::MAX_INTERVAL) {
+            sub(
+                ui,
+                format!(
+                    "Your saved {}-hour interval stays active until you edit it.",
+                    rotation.hours
+                ),
+            );
+        }
         self.cfg.rotation = rotation;
-        if self.cfg.rotation != self.saved.rotation && !ui.input(|i| i.pointer.any_down()) {
+        if toggle.is_some()
+            || (self.cfg.rotation != self.saved.rotation && !ui.input(|i| i.pointer.any_down()))
+        {
             let mut stored = self.saved.clone();
+            // Save only the rotation change. Never send a scene or commit a draft.
+            if let Some(i) = toggle {
+                let preset = &self.cfg.display_presets[i];
+                let Some(saved) = stored
+                    .display_presets
+                    .iter_mut()
+                    .find(|p| p.id == preset.id)
+                else {
+                    self.status
+                        .error("Save this preset before changing its rotation.");
+                    return;
+                };
+                saved.skip_rotation = !preset.skip_rotation;
+            }
             stored.rotation = self.cfg.rotation;
             stored.rotation.restart(Rotation::now());
             if !self.demo
@@ -173,21 +219,19 @@ impl App {
             {
                 self.status.error(format!("Could not save rotation. {e}"));
                 self.cfg.rotation = self.saved.rotation;
+                self.presets.interval = None;
             } else {
+                if let Some(i) = toggle {
+                    let preset = &mut self.cfg.display_presets[i];
+                    preset.skip_rotation = !preset.skip_rotation;
+                }
                 self.cfg.rotation = stored.rotation;
                 self.saved = stored;
             }
         }
-        if rotation.enabled() {
-            if self
-                .cfg
-                .display_presets
-                .iter()
-                .filter(|p| !p.scene.layers.is_empty())
-                .count()
-                < 2
-            {
-                sub(ui, "Save two nonempty presets to start rotation.");
+        if self.cfg.rotation.enabled() {
+            if self.cfg.rotation_choices().nth(1).is_none() {
+                sub(ui, "Rotation paused. Select at least two nonempty presets.");
             } else if self.cfg.selected_preset().is_some() && self.cfg.preset_changed() {
                 sub(ui, "Save your preset edits to resume rotation.");
             }
@@ -368,6 +412,7 @@ impl App {
         }
         let selected = self.cfg.selected_preset();
         let mut picked = None;
+        let dashboard = self.tab == 0;
         let dialog = Modal::new(Id::unique("display-gallery"))
             .frame(menu_frame().inner_margin(18))
             .backdrop_color(Color32::from_black_alpha(135))
@@ -398,6 +443,11 @@ impl App {
                         if close.clicked() {
                             ui.close();
                         }
+                        if dashboard && self.cfg.rotation.enabled() {
+                            let count = self.cfg.rotation_choices().count();
+                            let total = self.cfg.display_presets.len();
+                            sub(ui, format!("{count} of {total} in rotation"));
+                        }
                     });
                 });
                 if self.cfg.display_presets.is_empty() {
@@ -405,14 +455,19 @@ impl App {
                 } else {
                     picked = self.presets.gallery.show(
                         ui,
-                        &self.cfg.display_presets,
-                        selected,
+                        &self.cfg,
+                        dashboard.then_some(&self.live),
                         self.status.sending(),
                         &self.data,
+                        self.armed || self.demo,
                     );
                 }
-                if self.tab == 0 {
-                    self.rotation_controls(ui);
+                if dashboard {
+                    let toggle = match picked {
+                        Some(gallery::Choice::Toggle(i)) => Some(i),
+                        _ => None,
+                    };
+                    self.rotation_controls(ui, toggle);
                 } else if self.tab == 3 {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
@@ -443,12 +498,13 @@ impl App {
                     });
                 }
             });
-        if let Some(index) = picked {
+        if let Some(gallery::Choice::Display(index)) = picked {
             self.switch_display(ctx, index);
         }
         if dialog.should_close() {
             self.presets.open = false;
             self.presets.edit = None;
+            self.presets.interval = None;
             self.presets.gallery.close();
             ctx.request_repaint();
         }
@@ -1154,6 +1210,175 @@ mod tests {
             assert_eq!(fixed.get_or_insert_with(|| controls.clone()), &controls);
         }
         assert!(last_visible);
+    }
+
+    #[test]
+    fn dashboard_interval_fields_validate_typed_values_without_clipping() {
+        for (width, scale) in [(360., 1.), (420., 1.25), (490., 2.)] {
+            let mut app = App::new(true, None);
+            let ctx = Context::default();
+            theme(&ctx);
+            let frame = |app: &mut App, events| {
+                let mut raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 150.))),
+                    events,
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    CentralPanel::no_frame().show(ui, |ui| app.rotation_controls(ui, None));
+                });
+                out.textures_delta.clear();
+                let mut group = None;
+                for s in out.shapes {
+                    match s.shape {
+                        Shape::Rect(r) if r.fill == FIELD => group = Some(r.rect),
+                        Shape::Text(t) if !ctx.text_edit_focused() => {
+                            let bounds = Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(
+                                s.clip_rect.expand(1.).contains_rect(bounds),
+                                "{} at {scale}x: {bounds:?} outside {:?}",
+                                t.galley.text(),
+                                s.clip_rect
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                group.unwrap()
+            };
+            let group = frame(&mut app, vec![]);
+            let enter = |app: &mut App, column: f32, text: &str| {
+                let pos = group.center() + vec2(group.width() * column, 0.);
+                let click = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(
+                    app,
+                    vec![Event::PointerMoved(pos), click(true), click(false)],
+                );
+                frame(app, vec![]);
+                assert!(ctx.text_edit_focused());
+                frame(app, vec![Event::Text(text.into())]);
+                frame(
+                    app,
+                    vec![Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+                frame(app, vec![]);
+            };
+            enter(&mut app, -0.25, "0");
+            assert_eq!(app.saved.rotation.hours, 1.);
+            enter(&mut app, 0.25, "30");
+            assert_eq!(app.saved.rotation.hours, 0.5);
+            enter(&mut app, -0.25, "1.9");
+            assert_eq!(app.saved.rotation.hours, 0.5);
+            enter(&mut app, -0.25, "99");
+            enter(&mut app, 0.25, "61");
+            assert_eq!(app.saved.rotation.interval_parts(), [24, 60]);
+        }
+    }
+
+    #[test]
+    fn dashboard_checkboxes_never_play_a_preset_or_commit_other_changes() {
+        for scale in [1., 1.25, 2.] {
+            let mut app = App::new(true, None);
+            let ctx = Context::default();
+            theme(&ctx);
+            ctx.all_styles_mut(|s| s.animation_time = 0.);
+            for name in ["First", "Second", "Third"] {
+                app.cfg.create_preset(name.into());
+            }
+            app.cfg.rotation.mode = 1;
+            app.save_changes(&ctx);
+            app.presets.open = true;
+            let before = app.saved.clone();
+            app.cfg.state.automatic_cooling = !before.state.automatic_cooling;
+            let frame = |app: &mut App, click: Option<Pos2>| {
+                let mut raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(850., 500.))),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                if let Some(pos) = click {
+                    raw.events.push(Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        raw.events.push(Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                let mut out = ctx.run_ui(raw, |_| app.preset_gallery(&ctx));
+                out.textures_delta.clear();
+                let mut boxes = vec![];
+                let mut labels = BTreeMap::new();
+                for s in out.shapes {
+                    match s.shape {
+                        Shape::Rect(r)
+                            if (17.5..=20.5).contains(&r.rect.width())
+                                && r.rect.width() == r.rect.height() =>
+                        {
+                            assert!(s.clip_rect.contains_rect(r.rect.expand(4.)));
+                            boxes.push(r.rect.center());
+                        }
+                        Shape::Text(t) => {
+                            labels.insert(t.galley.text().to_owned(), t.pos);
+                        }
+                        _ => {}
+                    }
+                }
+                (boxes, labels)
+            };
+            frame(&mut app, None);
+            frame(&mut app, None);
+            let (boxes, labels) = frame(&mut app, None);
+            assert_eq!(boxes.len(), 3);
+            assert!(labels.contains_key("3 of 3 in rotation"));
+            assert!(labels["Playing"].x > boxes[1].x);
+            frame(&mut app, Some(boxes[2]));
+            assert!(app.saved.display_presets[2].skip_rotation);
+            assert_eq!(app.live, before.state);
+            assert!(frame(&mut app, None).1.contains_key("2 of 3 in rotation"));
+            frame(&mut app, Some(boxes[0]));
+            assert!(app.saved.display_presets[0].skip_rotation);
+            assert_eq!(app.saved.state, before.state);
+            assert_eq!(app.saved.profiles, before.profiles);
+            assert!(app.presets.open);
+            let (_, labels) = frame(&mut app, None);
+            assert!(labels.keys().any(|s| s.starts_with("Rotation paused")));
+            frame(&mut app, Some(labels["Off"] + vec2(5., 5.)));
+            let (boxes, _) = frame(&mut app, None);
+            assert!(boxes.is_empty());
+            frame(&mut app, None);
+            let (_, labels) = frame(&mut app, None);
+            frame(&mut app, Some(labels["Random"] + vec2(5., 5.)));
+            frame(&mut app, None);
+            let (boxes, labels) = frame(&mut app, None);
+            assert_eq!(app.saved.rotation.mode, 2);
+            assert!(labels.contains_key("1 of 3 in rotation"));
+            frame(&mut app, Some(boxes[0] - vec2(70., 60.)));
+            assert_eq!(app.saved.selected_preset(), Some(0));
+            assert!(app.saved.display_presets[0].skip_rotation);
+            app.tab = 3;
+            assert!(frame(&mut app, None).0.is_empty());
+        }
     }
 
     #[test]

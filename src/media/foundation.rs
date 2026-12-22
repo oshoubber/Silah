@@ -104,14 +104,24 @@ impl Encoder {
             let codec: IMFTransform =
                 CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)?;
             let control: ICodecAPI = codec.cast()?;
-            // Avoid retaining a long encode lookahead for an already-composed loop.
-            let _ = control.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+            // Parallelize across frames. Low latency splits each portrait frame
+            // into slices, with a seam halfway across the rotated OLED.
+            let parallel_frames = control
+                .SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(false))
+                .is_ok();
+            // Fall back to one worker if the codec cannot switch modes.
+            if !parallel_frames
+                || control
+                    .SetValue(&CODECAPI_AVEncNumWorkerThreads, &VARIANT::from(2u32))
+                    .is_err()
+            {
+                control.SetValue(&CODECAPI_AVEncNumWorkerThreads, &VARIANT::from(1u32))?;
+            }
             control.SetValue(
                 &CODECAPI_AVEncCommonRateControlMode,
                 &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
             )?;
             for (key, value) in [
-                (CODECAPI_AVEncNumWorkerThreads, 2u32),
                 (CODECAPI_AVEncCommonQualityVsSpeed, 0),
                 (CODECAPI_AVEncMPVGOPSize, 60),
             ] {
@@ -393,23 +403,34 @@ impl Reader {
 }
 
 #[test]
-fn native_stream() {
+fn native_stream_has_one_slice_per_frame_across_keyframes() {
+    const FRAMES: u32 = 65;
     let session = Session::open().unwrap();
     let mut enc = Encoder::new(&session).unwrap();
-    let frame = vec![128; (W * H * 3 / 2) as usize];
+    let mut frame = vec![128; (W * H * 3 / 2) as usize];
     let mut result = vec![];
-    for i in 0..12 {
+    for i in 0..FRAMES {
+        // Move a stripe across the former slice boundary in the portrait frame.
+        let start = (W / 2 - 64 + 2 * i) as usize * H as usize;
+        frame[start..start + 32 * H as usize].fill(210);
         enc.push(i, &frame, &mut result).unwrap();
+        frame[start..start + 32 * H as usize].fill(128);
     }
-    enc.finish(&mut result, 12).unwrap();
-    println!(
-        "{} bytes {:?}",
-        result.len(),
-        &result[..32.min(result.len())]
-    );
-    assert!(
-        result
-            .windows(4)
-            .any(|v| v[..3] == [0, 0, 1] && v[3] & 31 == 7)
-    );
+    enc.finish(&mut result, FRAMES).unwrap();
+    // Annex B, Baseline profile. The first unsigned Exp-Golomb code
+    // after each slice header must be 1 (first_mb_in_slice == 0).
+    let mut slices = 0;
+    let mut sequence = false;
+    for nal in result.windows(5).filter(|v| v[..3] == [0, 0, 1]) {
+        match nal[3] & 31 {
+            7 => sequence = true,
+            1 | 5 => {
+                assert!(sequence);
+                assert_ne!(nal[4] & 0x80, 0, "extra slice after frame {slices}");
+                slices += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(slices, FRAMES);
 }

@@ -424,6 +424,8 @@ mod tests {
             .display_composition
             .layers
             .push(Layer::new_widget(Widget::new(FLIP, 1)));
+        cfg.create_preset("Manual only".into());
+        cfg.display_presets[0].skip_rotation = true;
         cfg.create_preset("Clock".into());
         cfg.state.display_composition.layers[0] = Layer::new_widget(Widget::new(HALO, 1));
         cfg.create_preset("Rings".into());
@@ -445,9 +447,10 @@ mod tests {
             rotate_parked(&dir, 3600, &mut schedule, Some(&mut draft), Some(&mut live)).unwrap();
         assert!(matches!(action, Some(Action::Scene(_, 80))));
         assert_eq!(schedule.next, 7200);
-        assert_eq!(draft.cfg.selected_preset(), Some(0));
+        assert_eq!(draft.cfg.selected_preset(), Some(1));
         assert_eq!(draft.cfg.rotation, schedule);
         let (saved, _) = load(&dir);
+        assert!(saved.display_presets[0].skip_rotation);
         assert_eq!(saved.state.display_preset_id, live.display_preset_id);
         assert_eq!(saved.profiles, cfg.profiles);
         assert_ne!(

@@ -137,6 +137,9 @@ pub struct DisplayPreset {
     pub id: String,
     pub name: String,
     pub scene: Scene,
+    // Older libraries and new presets participate by default.
+    #[serde(default)]
+    pub skip_rotation: bool,
 }
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]
@@ -715,6 +718,7 @@ impl Settings {
             id,
             name,
             scene: self.state.display_composition.clone(),
+            skip_rotation: false,
         });
     }
 }
