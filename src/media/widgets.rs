@@ -168,13 +168,13 @@ struct Run<'a> {
 }
 impl Run<'_> {
     fn draw(&self, img: &mut RgbaImage, scale: f32) -> io::Result<()> {
+        // GDI may select a bitmap at preview size and substitute an outline
+        // face at larger sizes. Make the decision at the same size for both
+        // destinations, then reuse the preview ink for bitmap fonts.
         let (mut mask, mut ink, bitmap) =
-            measured_mask(self.family, self.size * scale, &self.text)?;
-        // GDI snaps bitmap faces such as 8514oem to discrete (and sometimes
-        // nonuniform) sizes. Fit at the editor's scale, then scale that ink.
-        // Keep outline fonts rasterized at their full destination resolution.
+            measured_mask(self.family, self.size * WIDGET_PREVIEW_SCALE, &self.text)?;
         let fit_scale = if bitmap { WIDGET_PREVIEW_SCALE } else { scale };
-        if fit_scale != scale {
+        if fit_scale != WIDGET_PREVIEW_SCALE {
             (mask, ink) = text_mask(self.family, self.size * fit_scale, &self.text)?;
         }
         let factor = (self.max_width * fit_scale / ink.width.max(1) as f32)
