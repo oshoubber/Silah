@@ -341,6 +341,7 @@ pub(super) fn encode(
             Ok(())
         });
         let mut canvas = Pixels::canvas();
+        let grade = picture::VideoGrade::new(scene.picture);
         let blending = scene.blending();
         if blending
             && let Some(pair) = scene.split_background()
@@ -369,7 +370,7 @@ pub(super) fn encode(
                 if clip.advance(frame, stop)? {
                     // Only grade freshly decoded pixels. Repeated frames retain
                     // the prior result, and overlays are composited afterwards.
-                    scene.picture.adjust_nv12(&mut clip.pixels.data);
+                    grade.apply(&mut clip.pixels.data);
                     if separate {
                         clip.transform.replace(&clip.pixels, &mut canvas.data);
                     } else {

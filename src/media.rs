@@ -28,7 +28,7 @@ mod widgets;
 pub(crate) use movie::preview_frames;
 pub(crate) use picture::FEATHER;
 use widgets::widget_image;
-pub(crate) use widgets::widget_texture;
+pub(crate) use widgets::{WIDGET_PREVIEW_SCALE, widget_texture};
 mod pixels;
 struct Temporary(PathBuf);
 impl Drop for Temporary {
@@ -315,6 +315,15 @@ pub(crate) fn text_mask(
     size: f32,
     text: &str,
 ) -> io::Result<(image::GrayImage, image::math::Rect)> {
+    let (mask, ink, _) = measured_mask(family, size, text)?;
+    Ok((mask, ink))
+}
+
+fn measured_mask(
+    family: &str,
+    size: f32,
+    text: &str,
+) -> io::Result<(image::GrayImage, image::math::Rect, bool)> {
     use std::ptr::null_mut;
     use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::*};
     let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
@@ -343,6 +352,9 @@ pub(crate) fn text_mask(
             name.as_ptr(),
         );
         SelectObject(dc, font);
+        let mut metrics = TEXTMETRICW::default();
+        let bitmap = GetTextMetricsW(dc, &mut metrics) != 0
+            && metrics.tmPitchAndFamily & (TMPF_VECTOR | TMPF_TRUETYPE) == 0;
         let mut size = SIZE::default();
         GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
         let w = size.cx.clamp(1, 4576);
@@ -392,7 +404,7 @@ pub(crate) fn text_mask(
             width: right.saturating_sub(ix),
             height: bottom.saturating_sub(iy),
         };
-        Ok((mask, ink))
+        Ok((mask, ink, bitmap))
     }
 }
 // The device accepts portrait scans. Draw only occupied pixels into that

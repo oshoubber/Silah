@@ -307,8 +307,10 @@ pub fn hit(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 pub fn highlight(ui: &Ui, resp: &Response, selected: bool, radius: u8) {
+    highlight_at(ui, resp.rect, resp, selected, radius);
+}
+pub fn highlight_at(ui: &Ui, r: Rect, resp: &Response, selected: bool, radius: u8) {
     let p = ui.painter();
-    let r = resp.rect;
     let id = resp.id;
     let a = hover(ui, resp);
     let sel = motion(ui, id.with("sel"), selected);

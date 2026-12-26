@@ -13,7 +13,7 @@ fn rotation_check(ui: &Ui, card: Rect, preset: &DisplayPreset, editable: bool) -
     let enabled = editable && !empty;
     let checked = !empty && !preset.skip_rotation;
     let center = card.right_bottom() - vec2(21., 18.5);
-    let target = Rect::from_center_size(center, vec2(42., 37.));
+    let target = card.with_min_y(card.bottom() - 37.);
     let id = ui.scope_id().with(("rotation", &preset.id));
     let mut response = ui.interact(target, id, Sense::click());
     response.widget_info(|| {
@@ -159,13 +159,21 @@ impl Gallery {
                         let index = row * columns + col;
                         let active = selected == Some(index);
                         let (r, passive) = ui.allocate_exact_size(size, Sense::hover());
+                        // Keep playback and rotation selection disjoint. A click
+                        // beside the check mark must never start another video.
+                        let image = r.shrink(7.).with_max_y(r.bottom() - 37.);
                         let card = if sending {
                             passive
                         } else {
-                            hit(ui, r, ("preset", &preset.id), &preset.name, active)
+                            hit(
+                                ui,
+                                if checks { image } else { r },
+                                ("preset", &preset.id),
+                                &preset.name,
+                                active,
+                            )
                         };
-                        highlight(ui, &card, active, 10);
-                        let image = r.shrink(7.).with_max_y(r.bottom() - 37.);
+                        highlight_at(ui, r, &card, active, 10);
                         let p = ui.painter();
                         p.rect_filled(image, 6, Color32::BLACK);
                         match self.cache.get(&preset.id) {

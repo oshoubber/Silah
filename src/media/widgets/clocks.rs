@@ -137,6 +137,52 @@ pub(super) fn face<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flip_digits_match_editor_proportions_at_fractional_oled_scale() {
+        let clock = Widget::new(FLIP, 1);
+        for font in ["8514oem", "Fixedsys"] {
+            // Some Windows images substitute an outline font for legacy faces.
+            if !measured_mask(font, 120., "05").unwrap().2 {
+                continue;
+            }
+            let mut runs = Vec::new();
+            face(&clock, font, 17 * 60 + 16, &mut String::new(), &mut runs);
+            for run in &runs[..2] {
+                let bounds = |scale: f32| {
+                    let mut image = RgbaImage::new(
+                        (200. * scale).round() as u32,
+                        (100. * scale).round() as u32,
+                    );
+                    run.draw(&mut image, scale).unwrap();
+                    let (mut left, mut top, mut right, mut bottom) =
+                        (image.width(), image.height(), 0, 0);
+                    for (x, y, p) in image.enumerate_pixels() {
+                        if p[3] != 0 {
+                            left = left.min(x);
+                            top = top.min(y);
+                            right = right.max(x + 1);
+                            bottom = bottom.max(y + 1);
+                        }
+                    }
+                    assert!(left < right && top < bottom);
+                    [(right - left) as f32, (bottom - top) as f32]
+                };
+                let preview = bounds(WIDGET_PREVIEW_SCALE);
+                for scale in [3., 3.4860744] {
+                    let oled = bounds(scale);
+                    for i in 0..2 {
+                        let expected = preview[i] * scale / WIDGET_PREVIEW_SCALE;
+                        assert!(
+                            (expected - oled[i]).abs() <= 1.,
+                            "{font} {}: preview {preview:?}, OLED {oled:?}",
+                            run.text
+                        );
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn midnight_noon_and_day_end() {
         assert_eq!(digits(0, false), [12, 0]);

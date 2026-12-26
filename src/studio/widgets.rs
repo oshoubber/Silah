@@ -75,7 +75,8 @@ impl Editor {
                     })
                 }
         }) {
-            let Ok(img) = media::widget_texture(spec, font, data, 2.) else {
+            let Ok(img) = media::widget_texture(spec, font, data, media::WIDGET_PREVIEW_SCALE)
+            else {
                 p.text(
                     bounds.center(),
                     Align2::CENTER_CENTER,

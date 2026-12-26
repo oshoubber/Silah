@@ -104,6 +104,8 @@ impl App {
 
     pub(super) fn rotate_display(&mut self, ctx: &Context) {
         if !self.cfg.rotation.enabled()
+            || self.presets.open
+            || self.cfg.rotation != self.saved.rotation
             || !(self.armed || self.demo)
             || self.data.blocked
             || self
@@ -121,7 +123,6 @@ impl App {
             || self.confirm
             || self.firmware_warning
             || self.updater.open()
-            || self.presets.edit.is_some()
             || self.studio.widget_modal_open()
             || self.layout_due.is_some()
             || ctx.egui_is_using_pointer()
@@ -195,6 +196,7 @@ impl App {
         }
         self.cfg.rotation = rotation;
         if toggle.is_some()
+            || self.cfg.rotation.mode != self.saved.rotation.mode
             || (self.cfg.rotation != self.saved.rotation && !ui.input(|i| i.pointer.any_down()))
         {
             let mut stored = self.saved.clone();
@@ -263,6 +265,15 @@ impl App {
     ) -> bool {
         let mut stored = self.saved.clone();
         stored.state.copy_layout(&next.state);
+        // A new or freshly saved layout deserves a full interval, even if
+        // the previous timer expired while its unsaved edits paused rotation.
+        if next.rotation.enabled()
+            && (next.state.display_preset_id != self.cfg.state.display_preset_id
+                || (self.cfg.preset_changed() && !next.preset_changed()))
+        {
+            next.rotation.restart(Rotation::now());
+            stored.rotation = next.rotation;
+        }
         stored.display_presets.clone_from(&next.display_presets);
         if restoring {
             // Reconnect a restored preset without committing any profile drafts.
@@ -963,6 +974,39 @@ mod tests {
     }
 
     #[test]
+    fn expired_rotation_waits_while_choosing_and_after_saving_a_new_preset() {
+        let mut app = App::new(true, None);
+        let ctx = Context::default();
+        app.cfg.create_preset("First".into());
+        app.cfg.create_preset("Second".into());
+        app.cfg.rotation.mode = 1;
+        app.cfg.rotation.next = 1;
+        app.save_changes(&ctx);
+        let before = app.saved.clone();
+        app.presets.open = true;
+        app.rotate_display(&ctx);
+        assert_eq!(app.cfg, before);
+        app.presets.name = "New".into();
+        let start = Rotation::now();
+        assert!(app.finish_preset_edit(Edit::Duplicate));
+        assert!(app.saved.rotation.next >= start + 3600);
+        app.presets.open = false;
+        app.rotate_display(&ctx);
+        assert_eq!(app.saved.selected_preset(), Some(2));
+        assert_eq!(app.live, before.state);
+        assert_eq!(app.saved.profiles, before.profiles);
+
+        // A timer that elapsed during edits must not undo the save.
+        app.cfg.rotation.next = 1;
+        app.saved.rotation.next = 1;
+        app.cfg.state.display_composition.layers[0].text = "Updated".into();
+        app.save_preset();
+        assert!(app.saved.rotation.next >= start + 3600);
+        assert_eq!(app.saved.rotation, app.cfg.rotation);
+        assert_eq!(app.cfg.selected_preset(), Some(2));
+    }
+
+    #[test]
     fn automatic_switch_restarts_deadline_without_changing_fans() {
         let mut app = App::new(true, None);
         let ctx = Context::default();
@@ -1363,9 +1407,26 @@ mod tests {
             assert!(app.presets.open);
             let (_, labels) = frame(&mut app, None);
             assert!(labels.keys().any(|s| s.starts_with("Rotation paused")));
+            // A near miss just outside the old 42-point check target is
+            // still a rotation edit, never a thumbnail click.
+            frame(&mut app, Some(boxes[0] - vec2(25., 0.)));
+            assert!(!app.saved.display_presets[0].skip_rotation);
+            assert_eq!(app.saved.state, before.state);
+            assert_eq!(app.live, before.state);
+            let (boxes, _) = frame(&mut app, None);
+            frame(&mut app, Some(boxes[0]));
+            let (_, labels) = frame(&mut app, None);
             frame(&mut app, Some(labels["Off"] + vec2(5., 5.)));
             let (boxes, _) = frame(&mut app, None);
             assert!(boxes.is_empty());
+            frame(&mut app, None);
+            let (_, labels) = frame(&mut app, None);
+            frame(&mut app, Some(labels["Cycle"] + vec2(5., 5.)));
+            assert!(app.saved.rotation.next > Rotation::now());
+            assert_eq!(app.saved.rotation.mode, 1);
+            assert_eq!(app.saved.state, before.state);
+            assert_eq!(app.cfg.active_profile_id, before.active_profile_id);
+            assert_eq!(app.live, before.state);
             frame(&mut app, None);
             let (_, labels) = frame(&mut app, None);
             frame(&mut app, Some(labels["Random"] + vec2(5., 5.)));

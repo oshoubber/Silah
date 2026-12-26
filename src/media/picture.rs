@@ -86,28 +86,48 @@ impl Picture {
             }
         }
     }
+}
 
-    pub(super) fn adjust_nv12(self, data: &mut [u8]) {
-        if !self.color_changed() {
-            return;
-        }
-        let [vibrance, contrast] = self.factors();
+// A movie uses the same grade for every source and frame. Evaluate the
+// original equations once for every possible NV12 value, before resampling.
+pub(super) struct VideoGrade {
+    luma: Option<[u8; 256]>,
+    chroma: Option<Box<[[u8; 2]]>>,
+}
+
+impl VideoGrade {
+    pub fn new(picture: Picture) -> Self {
+        let [vibrance, contrast] = picture.factors();
+        let luma = (picture.contrast != 0).then(|| {
+            std::array::from_fn(|n| {
+                let adjusted = (n as f32 - 125.5) * contrast + 125.5;
+                adjusted.round().clamp(16., 235.) as u8
+            })
+        });
+        let chroma = (picture.vibrance != 0).then(|| {
+            (0..=u16::MAX)
+                .map(|n| {
+                    let [u, v] = n.to_le_bytes().map(|x| f32::from(x) - 128.);
+                    let chroma = (u.abs().max(v.abs()) / 112.).min(1.);
+                    let scale = 1. + vibrance * (1. - chroma);
+                    let channel = |n: f32| (128. + n * scale).round().clamp(16., 240.) as u8;
+                    [channel(u), channel(v)]
+                })
+                .collect()
+        });
+        Self { luma, chroma }
+    }
+
+    pub fn apply(&self, data: &mut [u8]) {
         let (y, uv) = data.split_at_mut(data.len() / 3 * 2);
-        if self.contrast != 0 {
-            for luma in y {
-                let adjusted = (f32::from(*luma) - 125.5) * contrast + 125.5;
-                *luma = adjusted.round().clamp(16., 235.) as u8;
+        if let Some(table) = &self.luma {
+            for value in y {
+                *value = table[usize::from(*value)];
             }
         }
-        if self.vibrance != 0 {
+        if let Some(table) = &self.chroma {
             for pair in uv.as_chunks_mut::<2>().0 {
-                let u = f32::from(pair[0]) - 128.;
-                let v = f32::from(pair[1]) - 128.;
-                let chroma = (u.abs().max(v.abs()) / 112.).min(1.);
-                let scale = 1. + vibrance * (1. - chroma);
-                let channel = |n: f32| (128. + n * scale).round().clamp(16., 240.) as u8;
-                pair[0] = channel(u);
-                pair[1] = channel(v);
+                *pair = table[usize::from(u16::from_le_bytes(*pair))];
             }
         }
     }
@@ -130,7 +150,7 @@ mod tests {
             };
             let mut video = Pixels::default();
             video.rgba(&source);
-            picture.adjust_nv12(&mut video.data);
+            VideoGrade::new(picture).apply(&mut video.data);
             let frame = video.rgb(2, 2, 0, 2);
             let mut image = source.clone();
             picture.adjust_image(&mut image);

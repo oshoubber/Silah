@@ -2,6 +2,8 @@ use super::*;
 use std::fmt::Write;
 mod clocks;
 
+pub(crate) const WIDGET_PREVIEW_SCALE: f32 = 2.;
+
 const ICONS: [&str; 3] = [
     "M-5 -5H5V5H-5ZM-2 -2H2V2H-2ZM-2 -7V-5M2 -7V-5M-2 5V7M2 5V7M-7 -2H-5M-7 2H-5M5 -2H7M5 2H7",
     "M0 -7C-2 -3.8 -5 -.3 -5 2A5 5 0 0 0 5 2C5 -.3 2 -3.8 0 -7ZM-2.4 2Q-2 4 0 4.4",
@@ -166,11 +168,38 @@ struct Run<'a> {
 }
 impl Run<'_> {
     fn draw(&self, img: &mut RgbaImage, scale: f32) -> io::Result<()> {
-        let (mut mask, mut ink) = text_mask(self.family, self.size * scale, &self.text)?;
-        let factor = (self.max_width * scale / ink.width.max(1) as f32)
-            .min(self.size * scale * 0.9 / ink.height.max(1) as f32);
+        let (mut mask, mut ink, bitmap) =
+            measured_mask(self.family, self.size * scale, &self.text)?;
+        // GDI snaps bitmap faces such as 8514oem to discrete (and sometimes
+        // nonuniform) sizes. Fit at the editor's scale, then scale that ink.
+        // Keep outline fonts rasterized at their full destination resolution.
+        let fit_scale = if bitmap { WIDGET_PREVIEW_SCALE } else { scale };
+        if fit_scale != scale {
+            (mask, ink) = text_mask(self.family, self.size * fit_scale, &self.text)?;
+        }
+        let factor = (self.max_width * fit_scale / ink.width.max(1) as f32)
+            .min(self.size * fit_scale * 0.9 / ink.height.max(1) as f32);
         if factor < 1. {
-            (mask, ink) = text_mask(self.family, self.size * scale * factor, &self.text)?;
+            (mask, ink) = text_mask(self.family, self.size * fit_scale * factor, &self.text)?;
+        }
+        if ink.width == 0 || ink.height == 0 {
+            return Ok(());
+        }
+        if fit_scale != scale {
+            let extent = |n: u32| (n as f32 * scale / fit_scale).round().max(1.) as u32;
+            let crop = imageops::crop_imm(&mask, ink.x, ink.y, ink.width, ink.height);
+            let filter = if scale > fit_scale {
+                imageops::FilterType::Nearest
+            } else {
+                imageops::FilterType::Triangle
+            };
+            mask = imageops::resize(&*crop, extent(ink.width), extent(ink.height), filter);
+            ink = image::math::Rect {
+                x: 0,
+                y: 0,
+                width: mask.width(),
+                height: mask.height(),
+            };
         }
         let [r, g, b] = self.color;
         let cropped = RgbaImage::from_fn(ink.width, ink.height, |x, y| {

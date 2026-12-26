@@ -147,7 +147,10 @@ struct Plane {
 impl Plane {
     fn paint<const N: usize>(&self, src: &Pixels, dst: &mut [u8]) {
         let data = &src.data[self.input..];
-        let alpha = src.alpha.get(self.input..).filter(|s| !s.is_empty());
+        let Some(alpha) = src.alpha.get(self.input..).filter(|s| !s.is_empty()) else {
+            self.paint_opaque::<N>(data, dst);
+            return;
+        };
         for (&row, output) in self
             .rows
             .iter()
@@ -158,7 +161,7 @@ impl Plane {
                 .iter()
                 .zip(output[self.left..].as_chunks_mut::<N>().0)
             {
-                let weight = alpha.map_or(255, |a| sample(a, row, col, 0));
+                let weight = sample(alpha, row, col, 0);
                 if weight == 0 {
                     continue;
                 }
@@ -169,6 +172,23 @@ impl Plane {
                     } else {
                         blend(*d, n, weight)
                     };
+                }
+            }
+        }
+    }
+
+    fn paint_opaque<const N: usize>(&self, data: &[u8], dst: &mut [u8]) {
+        // OLED rotation makes a full output row stride down the entire source.
+        // Work in short strips to reuse those cache lines across adjacent rows.
+        const STRIP: usize = 32;
+        let rows = dst[self.output..].as_chunks_mut::<ROW>().0;
+        for (i, cols) in self.cols.chunks(STRIP).enumerate() {
+            let start = self.left + i * STRIP * N;
+            for (&row, output) in self.rows.iter().zip(&mut *rows) {
+                for (&col, pixel) in cols.iter().zip(output[start..].as_chunks_mut::<N>().0) {
+                    for (j, value) in pixel.iter_mut().enumerate() {
+                        *value = sample(data, row, col, j);
+                    }
                 }
             }
         }
@@ -234,6 +254,33 @@ impl Transform {
         self.uv.paint::<2>(src, dst);
     }
 }
+#[test]
+fn opaque_strips_match_scalar_sampling_for_crops_and_rotations() {
+    let mut src = Pixels::canvas();
+    for (i, byte) in src.data.iter_mut().enumerate() {
+        *byte = (i ^ (i >> 9)) as u8;
+    }
+    for (rotation, media_region) in [(0, 0), (90, 1), (180, 2), (270, 0)] {
+        let layer = Layer {
+            kind: 7,
+            media_region,
+            media_zoom: 1.17,
+            media_offset_x: 0.71,
+            media_offset_y: -0.53,
+            media_free_pan: true,
+            ..Default::default()
+        };
+        let transform = Transform::new(&layer, W as usize, H as usize, rotation);
+        let mut opaque = Pixels::canvas();
+        transform.paint(&src, &mut opaque.data);
+        let mut reference = Pixels::canvas();
+        src.alpha.resize(src.data.len(), 255);
+        transform.paint(&src, &mut reference.data);
+        src.alpha.clear();
+        assert!(opaque.data == reference.data, "rotation {rotation}");
+    }
+}
+
 #[test]
 fn placement_covers_the_selected_oled_region_with_one_continuous_crop() {
     // A left-to-right ramp would restart at the seam if Both repeated the video.

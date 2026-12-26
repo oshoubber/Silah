@@ -94,7 +94,9 @@ Check the temperature before selecting a CPU curve and again after restarting Wi
 
 ### Rotating presets
 
-Open **Dashboard → Display presets**. Choose **Cycle** for gallery order or **Random** to shuffle without repeating the current preset. Check the presets you want in rotation. All nonempty presets start checked. Click any thumbnail to play it immediately, even if it's unchecked. Unchecking the playing preset leaves it on screen until the next switch.
+Open **Dashboard → Display presets**. Choose **Cycle** for gallery order or **Random** to shuffle without repeating the current preset. Click the name or checkbox below a thumbnail to include or exclude it. All nonempty presets start checked. Click the thumbnail itself to play it immediately, even if it's unchecked.
+
+Automatic switches wait while the gallery is open. Changing the mode or checklist starts a fresh interval and keeps the current preset playing.
 
 Set **Hours** (0–24) and **Minutes** (0–60). For half an hour, enter 0 hours and 30 minutes. A zero interval keeps the previous setting. Playing a preset manually or changing the selection restarts the timer.
 
